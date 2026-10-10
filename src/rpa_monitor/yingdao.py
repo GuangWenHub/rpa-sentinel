@@ -55,15 +55,29 @@ class YingdaoClient:
         self._token = result["data"]["accessToken"]; return self._token
 
     def list_jobs(self, begin: str, end: str, full: bool = True, size: int = 100) -> list[dict]:
-        cursor, rows = "", []
+        cursor, by_id, seen_cursors = "", {}, set()
+        self.last_list_pages = 0
         while True:
-            body = {"triggerTimeBegin": begin, "triggerTimeEnd": end, "cursorDirection": "next", "cursorId": cursor, "size": min(size, 100), "queryApi": False}
-            data = (self._post("/oapi/dispatch/v2/job/list", body).get("data") or {})
-            for job in data.get("dataList") or []: job["statusCn"] = status_cn(job.get("status")); rows.append(normalize_job(job))
+            body = {"triggerTimeBegin": begin, "triggerTimeEnd": end, "cursorDirection": "next", "cursorId": cursor, "size": max(1, min(size, 100)), "queryApi": False}
+            data = self._post("/oapi/dispatch/v2/job/list", body).get("data")
+            self.last_list_pages += 1
+            if not isinstance(data, dict) or not isinstance(data.get("dataList"), list) or not isinstance(data.get("hasData"), bool):
+                raise RuntimeError("影刀分页数据格式异常，本轮查询未完成")
+            for raw in data["dataList"]:
+                if not isinstance(raw, dict) or not raw.get("jobUuid") or not raw.get("status"):
+                    raise RuntimeError("影刀分页记录缺少执行 ID 或状态，本轮查询未完成")
+                job = dict(raw)
+                job["statusCn"] = status_cn(job.get("status"))
+                by_id[str(job["jobUuid"])] = normalize_job(job)
+            if not full or not data["hasData"]:
+                break
             next_id = data.get("nextId")
-            if not full or not data.get("hasData") or not next_id or next_id == cursor: break
+            if isinstance(next_id, bool) or not isinstance(next_id, (str, int)) or not next_id or str(next_id) == str(cursor) or str(next_id) in seen_cursors or not data["dataList"]:
+                raise RuntimeError("影刀分页游标异常，本轮查询未完成")
+            seen_cursors.add(str(next_id))
             cursor = next_id
-        return rows
+        return list(by_id.values())
+
 
     def query_job(self, job_uuid: str) -> dict:
         job = self._post("/oapi/dispatch/v2/job/query", {"jobUuid": job_uuid}).get("data") or {}
