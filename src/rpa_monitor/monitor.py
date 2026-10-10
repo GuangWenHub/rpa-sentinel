@@ -24,6 +24,23 @@ def _within_window(now: datetime, settings: dict) -> bool:
     return start <= now.time().replace(tzinfo=None) <= end
 
 
+def _scan_window(state: dict, now: datetime) -> tuple[datetime, datetime, bool]:
+    """Legacy lastScanAt may come from a truncated scan and cannot be a checkpoint."""
+    end = now.replace(microsecond=0)
+    checkpoint = state.get("completedThrough")
+    if not checkpoint:
+        begin = (end - timedelta(days=1)).replace(hour=17, minute=30, second=0)
+        return begin, end, True
+    try:
+        previous = datetime.fromisoformat(str(checkpoint).replace("Z", "+00:00"))
+        previous = previous.astimezone(end.tzinfo) if previous.tzinfo else previous.replace(tzinfo=end.tzinfo)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("完整扫描时间点格式异常，请核对本地状态") from exc
+    if previous > end:
+        raise RuntimeError("完整扫描时间点晚于当前时间，请核对系统时钟")
+    return previous - timedelta(minutes=5), end, False
+
+
 def _merge(existing: list[dict], incoming: list[dict]) -> list[dict]:
     by_id = {str(x.get("jobUuid")): normalize_job(x) for x in existing if x.get("jobUuid")}
     for row in incoming:
@@ -113,10 +130,13 @@ def run_scan(force: bool = False, analyze_ai: bool = True) -> dict:
             write_json("monitor_status.json", result); return result
 
     state = read_json("monitor_state.json", {})
-    first_full = state.get("fullScanDate") != now.date().isoformat()
-    begin = (now - timedelta(days=1)).replace(hour=17, minute=30, second=0, microsecond=0)
+    begin, scan_end, first_full = _scan_window(state, now)
     client = YingdaoClient()
-    incoming = client.list_jobs(begin.strftime("%Y-%m-%d %H:%M:%S"), now.strftime("%Y-%m-%d %H:%M:%S"), full=first_full, size=100 if first_full else 50)
+    try:
+        incoming = client.list_jobs(begin.strftime("%Y-%m-%d %H:%M:%S"), scan_end.strftime("%Y-%m-%d %H:%M:%S"), full=True, size=100)
+    except Exception:
+        write_json("monitor_status.json", {"ok": False, "message": "执行记录分页读取失败，完整扫描时间点保持不变", "updatedAt": _iso_now()})
+        raise
     rows = _merge(read_json("run_records.json", []), incoming)
     rows = annotate_attention(rows)
 
@@ -156,8 +176,20 @@ def run_scan(force: bool = False, analyze_ai: bool = True) -> dict:
         recycled_ids = {str(x.get("job", {}).get("jobUuid")) for x in read_ndjson("recycle_bin.ndjson")}
         anomalies = merge_scan_anomalies(anomalies, snapshot, current, recycled_ids)
         write_ndjson("anomalies.ndjson", anomalies)
-    state.update({"fullScanDate": now.date().isoformat(), "lastScanAt": _iso_now(), "lastCount": len(incoming)})
-    write_json("monitor_state.json", state)
-    result = {"ok": True, "firstFull": first_full, "fetched": len(incoming), "records": len(rows), "anomalies": len(anomalies), "attention": sum(1 for x in anomalies if x.get("needsAttention") and not x.get("resolved")), "notifications": notices, "recoverySync": recovery_stats, "updatedAt": _iso_now()}
+    page_count = getattr(client, "last_list_pages", 0)
+    result = {"ok": True, "firstFull": first_full, "fetched": len(incoming), "records": len(rows), "anomalies": len(anomalies), "attention": sum(1 for x in anomalies if x.get("needsAttention") and not x.get("resolved")), "notifications": notices, "recoverySync": recovery_stats, "updatedAt": _iso_now(),
+              "scanWindow": {"mode": "bootstrap" if first_full else "incremental", "begin": begin.isoformat(), "end": scan_end.isoformat(), "pages": page_count if isinstance(page_count, int) else 0}}
     write_json("monitor_status.json", result)
+    # Advance only after every page and both record stores have been saved.
+    with anomaly_transaction():
+        state = read_json("monitor_state.json", {})
+        checkpoint = state.get("completedThrough")
+        if checkpoint:
+            saved = datetime.fromisoformat(str(checkpoint).replace("Z", "+00:00"))
+            saved = saved.astimezone(scan_end.tzinfo) if saved.tzinfo else saved.replace(tzinfo=scan_end.tzinfo)
+        else:
+            saved = None
+        if saved is None or saved <= scan_end:
+            state.update({"fullScanDate": now.date().isoformat(), "lastScanAt": _iso_now(), "lastCount": len(incoming), "completedThrough": scan_end.isoformat()})
+            write_json("monitor_state.json", state)
     return result
