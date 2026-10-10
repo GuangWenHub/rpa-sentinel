@@ -33,17 +33,25 @@ class YingdaoClient:
         headers = {"Content-Type": "application/json"}
         if auth: headers["Authorization"] = "Bearer " + self.token()
         req = Request(self.base + path, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers)
-        with urlopen(req, timeout=45) as response: result = json.loads(response.read().decode("utf-8"))
+        with urlopen(req, timeout=45) as response:
+            if response.getcode() != 200:
+                raise RuntimeError("影刀接口 HTTP 状态异常")
+            result = json.loads(response.read().decode("utf-8"))
         if not result.get("success") or result.get("code") not in (None, 0, 200):
             raise RuntimeError(f"影刀接口失败 code={result.get('code')} message={result.get('message') or result.get('msg') or 'unknown'}")
+        if "data" not in result or result["data"] is None:
+            raise RuntimeError("影刀接口缺少有效 data")
         return result
 
     def token(self) -> str:
         if self._token: return self._token
         body = ("accessKeyId=" + self.key_id + "&accessKeySecret=" + self.key_secret).encode("utf-8")
         req = Request(self.base + "/oapi/token/v2/token/create", data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
-        with urlopen(req, timeout=30) as response: result = json.loads(response.read().decode("utf-8"))
-        if not result.get("success") or not result.get("data", {}).get("accessToken"): raise RuntimeError("影刀鉴权失败")
+        with urlopen(req, timeout=30) as response:
+            if response.getcode() != 200:
+                raise RuntimeError("影刀鉴权 HTTP 状态异常")
+            result = json.loads(response.read().decode("utf-8"))
+        if not result.get("success") or result.get("code") not in (None, 0, 200) or not result.get("data", {}).get("accessToken"): raise RuntimeError("影刀鉴权失败")
         self._token = result["data"]["accessToken"]; return self._token
 
     def list_jobs(self, begin: str, end: str, full: bool = True, size: int = 100) -> list[dict]:

@@ -9,7 +9,7 @@ from .config import load_settings, save_settings
 from .monitor import run_scan
 from .retry import manual_retry
 from .rules import apply_handling_status, filter_anomaly_view
-from .storage import housekeeping, read_json, read_ndjson, restore, recycle, write_ndjson
+from .storage import anomaly_transaction, housekeeping, read_json, read_ndjson, restore, recycle, write_ndjson
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="strict")
@@ -27,7 +27,7 @@ def _find_job(job_uuid: str) -> dict:
     raise RuntimeError("未找到运行记录")
 
 
-def main(argv=None) -> int:
+def _main(argv=None) -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
     scan = sub.add_parser("scan"); scan.add_argument("--force", action="store_true"); scan.add_argument("--no-ai", action="store_true")
@@ -59,10 +59,11 @@ def main(argv=None) -> int:
             _print(rows)
         elif args.command == "analyze":
             job = _find_job(args.job); result = analyze(job, str(job.get("screenshotPath", "")))
-            rows = read_ndjson("anomalies.ndjson")
-            for row in rows:
-                if str(row.get("job", {}).get("jobUuid")) == args.job: row.update({"analysis": result, "aiState": "done", "nextAiAttempt": ""})
-            write_ndjson("anomalies.ndjson", rows); _print(result)
+            with anomaly_transaction():
+                rows = read_ndjson("anomalies.ndjson")
+                for row in rows:
+                    if str(row.get("job", {}).get("jobUuid")) == args.job: row.update({"analysis": result, "aiState": "done", "nextAiAttempt": ""})
+                write_ndjson("anomalies.ndjson", rows); _print(result)
         elif args.command == "ai-session-init": _print(initialize_analysis_session())
         elif args.command == "retry": _print(manual_retry(_find_job(args.job), load_settings()))
         elif args.command == "resolve":
@@ -82,6 +83,18 @@ def main(argv=None) -> int:
         return 0
     except Exception as exc:
         _print({"ok": False, "error": str(exc)}); return 1
+
+
+def main(argv=None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] in {"handle", "handle-before", "resolve", "recycle", "restore"}:
+        try:
+            with anomaly_transaction():
+                return _main(arguments)
+        except Exception:
+            _print({"ok": False, "error": "异常状态保存失败，请稍后重试"})
+            return 1
+    return _main(arguments)
 
 
 if __name__ == "__main__": sys.exit(main())

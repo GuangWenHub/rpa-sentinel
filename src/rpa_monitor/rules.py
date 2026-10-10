@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime
 
 LOOP_PREFIXES = ("10min_", "20min_")
 HANDLING_STATUSES = ("pending", "resolved", "ignored")
@@ -39,6 +40,7 @@ def apply_handling_status(rows: list[dict], job_uuid: str, value: str) -> bool:
         if str(row.get("job", {}).get("jobUuid")) == str(job_uuid):
             row["handlingStatus"] = value
             row["resolved"] = value == "resolved"
+            row["handlingUpdatedAt"] = datetime.now().astimezone().isoformat()
             return True
     return False
 

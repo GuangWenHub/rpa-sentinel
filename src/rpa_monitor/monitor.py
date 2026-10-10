@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from .codex_ai import CodexUnavailable, analyze, next_attempt_time
 from .config import load_settings
 from .retry import automatic_retry
+from .recovery import reconcile_pending, merge_scan_anomalies
 from .roster import workday
 from .rules import annotate_attention, is_loop_task, normalize_job, task_name
-from .storage import housekeeping, read_json, read_ndjson, write_json, write_ndjson
+from .storage import anomaly_transaction, housekeeping, read_json, read_ndjson, write_json, write_ndjson
 from .yingdao import YingdaoClient
 
 
@@ -52,7 +54,8 @@ def _upsert_anomalies(rows: list[dict], previous: list[dict]) -> list[dict]:
             continue
         key = str(job.get("jobUuid"))
         record = by_id.get(key, {"firstSeenAt": now, "resolved": False})
-        record.update({"job": job, "lastSeenAt": now, "needsAttention": bool(job.get("needsAttention")), "isLoopTask": bool(job.get("isLoopTask"))})
+        record.setdefault("job", deepcopy(job))
+        record.update({"lastSeenAt": now, "needsAttention": bool(job.get("needsAttention")), "isLoopTask": bool(job.get("isLoopTask"))})
         record.setdefault("handlingStatus", "resolved" if record.get("resolved") else "pending")
         if job.get("isLoopTask"):
             record["aiState"] = "skipped_loop"
@@ -117,10 +120,13 @@ def run_scan(force: bool = False, analyze_ai: bool = True) -> dict:
     rows = _merge(read_json("run_records.json", []), incoming)
     rows = annotate_attention(rows)
 
-    known = {str(x.get("job", {}).get("jobUuid")) for x in read_ndjson("anomalies.ndjson")}
+    with anomaly_transaction():
+        snapshot = read_ndjson("anomalies.ndjson")
+        recycled_ids = {str(x.get("job", {}).get("jobUuid")) for x in read_ndjson("recycle_bin.ndjson")}
+    known = {str(x.get("job", {}).get("jobUuid")) for x in snapshot}
     for job in rows:
         is_error = str(job.get("statusCn")) == "异常" or str(job.get("status", "")).lower() in ("error", "failed", "fail", "timeout")
-        if is_error and str(job.get("jobUuid")) not in known:
+        if is_error and str(job.get("jobUuid")) not in known and str(job.get("jobUuid")) not in recycled_ids:
             try:
                 detail = client.query_job(str(job.get("jobUuid")))
                 job.update(detail)
@@ -131,18 +137,27 @@ def run_scan(force: bool = False, analyze_ai: bool = True) -> dict:
             except Exception as exc:
                 job["detailQueryError"] = str(exc)
 
+    anomalies = _upsert_anomalies([r for r in rows if str(r.get("jobUuid")) not in recycled_ids], deepcopy(snapshot))
+    observations, recovery_stats = reconcile_pending(anomalies, incoming, read_json("retry_chains.json", {}), client)
+    rows = annotate_attention(_merge(rows, observations))
     write_json("run_records.json", rows)
-    anomalies = _upsert_anomalies(rows, read_ndjson("anomalies.ndjson"))
     notices: list[dict] = [
         {"type": "new_error", "jobUuid": x.get("job", {}).get("jobUuid"), "title": task_name(x.get("job", {})), "message": "发现新的需关注异常"}
         for x in anomalies if x.get("needsAttention") and not x.get("resolved") and str(x.get("job", {}).get("jobUuid")) not in known
     ]
+    with anomaly_transaction():
+        anomalies = merge_scan_anomalies(anomalies, snapshot, read_ndjson("anomalies.ndjson"),
+            {str(x.get("job", {}).get("jobUuid")) for x in read_ndjson("recycle_bin.ndjson")})
     if analyze_ai:
         anomalies, ai_notices = _analyze_pending(anomalies, rows, settings)
         notices.extend(ai_notices)
-    write_ndjson("anomalies.ndjson", anomalies)
+    with anomaly_transaction():
+        current = read_ndjson("anomalies.ndjson")
+        recycled_ids = {str(x.get("job", {}).get("jobUuid")) for x in read_ndjson("recycle_bin.ndjson")}
+        anomalies = merge_scan_anomalies(anomalies, snapshot, current, recycled_ids)
+        write_ndjson("anomalies.ndjson", anomalies)
     state.update({"fullScanDate": now.date().isoformat(), "lastScanAt": _iso_now(), "lastCount": len(incoming)})
     write_json("monitor_state.json", state)
-    result = {"ok": True, "firstFull": first_full, "fetched": len(incoming), "records": len(rows), "anomalies": len(anomalies), "attention": sum(1 for x in anomalies if x.get("needsAttention") and not x.get("resolved")), "notifications": notices, "updatedAt": _iso_now()}
+    result = {"ok": True, "firstFull": first_full, "fetched": len(incoming), "records": len(rows), "anomalies": len(anomalies), "attention": sum(1 for x in anomalies if x.get("needsAttention") and not x.get("resolved")), "notifications": notices, "recoverySync": recovery_stats, "updatedAt": _iso_now()}
     write_json("monitor_status.json", result)
     return result
