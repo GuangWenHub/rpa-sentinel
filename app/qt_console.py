@@ -940,7 +940,16 @@ class MainWindow(QMainWindow):
         )
         analysis_text = json.dumps(row["analysis"], ensure_ascii=False, indent=2) if row["analysis"] else "暂无 AI 分析"
         summary = row["summary"] or "本次记录没有错误摘要"
-        self.detail_text.setPlainText(f"错误摘要\n{summary}\n\nAI 分析\n{analysis_text}")
+        resolution = row["raw"].get("resolution") or {}
+        resolution_text = ""
+        if resolution:
+            resolution_text = (
+                f"\n\n处理依据\n{resolution.get('reason', '')}"
+                f"\n成功执行 ID：{resolution.get('successJobUuid', '')}"
+                f"\n完成时间：{resolution.get('completedAt', '')}"
+                f"\n确认时间：{resolution.get('confirmedAt', '')}"
+            )
+        self.detail_text.setPlainText(f"错误摘要\n{summary}\n\nAI 分析\n{analysis_text}{resolution_text}")
         self.set_screenshot(row["screenshot"])
 
     def set_screenshot(self, path: str):

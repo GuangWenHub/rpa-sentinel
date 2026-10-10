@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+import threading
+import os
+import time
 import json
 from datetime import datetime, timedelta
 from typing import Iterable
@@ -47,7 +51,7 @@ def restore(job_uuid: str) -> bool:
     append_ndjson("anomalies.ndjson", found); write_ndjson("recycle_bin.ndjson", [x for x in rows if str(x.get("job", {}).get("jobUuid")) != job_uuid]); return True
 
 
-def housekeeping() -> dict:
+def _housekeeping() -> dict:
     """异常保留30天；回收站中的记录保留2天。"""
     now = datetime.now().astimezone(); archive_before = now - timedelta(days=30); purge_before = now - timedelta(days=2)
     def parsed(raw: str):
@@ -70,3 +74,57 @@ def housekeeping() -> dict:
     if moved: write_ndjson("anomalies.ndjson", kept)
     write_ndjson("recycle_bin.ndjson", retained)
     return {"archived": len(moved), "purged": len(recycle_rows) - len(retained)}
+
+
+_state_lock = threading.RLock()
+_lock_depth = threading.local()
+
+
+@contextmanager
+def anomaly_transaction():
+    """Serialize read/modify/write across CLI processes, with same-thread nesting."""
+    with _state_lock:
+        depth = getattr(_lock_depth, "value", 0)
+        if depth:
+            _lock_depth.value = depth + 1
+            try:
+                yield
+            finally:
+                _lock_depth.value = depth
+            return
+        ensure_layout()
+        with (DATA_DIR / ".anomalies.lock").open("a+b") as stream:
+            stream.seek(0, os.SEEK_END)
+            if stream.tell() == 0:
+                stream.write(b"0")
+                stream.flush()
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    stream.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("异常状态正在保存，请稍后重试")
+                    time.sleep(0.05)
+            _lock_depth.value = 1
+            try:
+                yield
+            finally:
+                _lock_depth.value = 0
+                stream.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def housekeeping() -> dict:
+    with anomaly_transaction():
+        return _housekeeping()
