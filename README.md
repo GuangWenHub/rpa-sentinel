@@ -64,6 +64,7 @@ python -m rpa_monitor.cli ai-session-init
 - `yingdao.py`：影刀令牌、运行记录、详情、截图及重试接口。
 - `rules.py`：循环任务、连续异常及自动重试安全条件。
 - `monitor.py`：每轮巡检的编排与状态落盘。
+- `recovery.py`：待处理异常补查、成功执行关联、解决证据保存和人工处理变更保护。
 - `codex_ai.py`：续接当前本地 Codex 会话进行只读分析；额度失败时 30 分钟后重试分析。
 - `retry.py`：手动/自动立即重试与跨新 jobUuid 的重试链计数。
 - `roster.py`：飞书排班日历每日缓存与授权异常处理。
