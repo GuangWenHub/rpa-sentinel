@@ -2,12 +2,71 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import threading
-import os
-import time
 import json
+import os
+import tempfile
+import time
+import traceback
+import uuid
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Iterable
 from .config import DATA_DIR, ensure_layout
+
+WRITE_RETRY_SECONDS = 3.0
+
+
+def record_diagnostic(source: str, error: BaseException) -> str:
+    """Save error codes and frame locations only, never messages or local values."""
+    reference = uuid.uuid4().hex[:12]
+    entry = {
+        "id": reference, "at": datetime.now().astimezone().isoformat(),
+        "source": source, "errorType": type(error).__name__,
+        "errno": getattr(error, "errno", None), "winerror": getattr(error, "winerror", None),
+        "frames": [{"file": Path(f.filename).name, "line": f.lineno, "function": f.name}
+                   for f in traceback.extract_tb(error.__traceback__)],
+    }
+    try:
+        with (DATA_DIR / "operation_errors.ndjson").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        return ""
+    return reference
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """使用唯一临时文件写入，避免多个子进程争用同一 .tmp 文件。"""
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=path.parent,
+            delete=False,
+        ) as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+            temp_path = Path(stream.name)
+        deadline = time.monotonic() + WRITE_RETRY_SECONDS
+        delay = 0.05
+        while True:
+            try:
+                os.replace(temp_path, path)
+                temp_path = None
+                return
+            except PermissionError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(delay, remaining))
+                delay = min(0.2, delay * 2)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def read_json(name: str, default):
@@ -17,8 +76,8 @@ def read_json(name: str, default):
 
 
 def write_json(name: str, value) -> None:
-    ensure_layout(); path = DATA_DIR / name; temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8"); temp.replace(path)
+    ensure_layout(); path = DATA_DIR / name
+    _atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=2))
 
 
 def read_ndjson(name: str) -> list[dict]:
@@ -31,8 +90,9 @@ def read_ndjson(name: str) -> list[dict]:
 
 
 def write_ndjson(name: str, rows: Iterable[dict]) -> None:
-    ensure_layout(); path = DATA_DIR / name; temp = path.with_suffix(path.suffix + ".tmp")
-    text = "\n".join(json.dumps(row, ensure_ascii=False) for row in rows); temp.write_text(text + ("\n" if text else ""), encoding="utf-8"); temp.replace(path)
+    ensure_layout(); path = DATA_DIR / name
+    text = "\n".join(json.dumps(row, ensure_ascii=False) for row in rows)
+    _atomic_write_text(path, text + ("\n" if text else ""))
 
 
 def append_ndjson(name: str, row: dict) -> None:

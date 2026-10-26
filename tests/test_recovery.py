@@ -80,21 +80,89 @@ class RecoveryTests(unittest.TestCase):
         recovery.reconcile_pending([anomaly(handling="resolved"), anomaly(handling="ignored")], [], {}, client)
         client.query_job.assert_not_called()
 
-    def test_query_limit_rotates_even_when_api_fails(self):
-        rows = [anomaly(str(i)) for i in range(3)]
+    def test_eligible_requires_attention_and_unmarked_handling(self):
+        rows = [anomaly(str(i)) for i in range(7)]
+        for row, value in zip(rows[:4], ["pending", "", None, "missing"]):
+            if value == "missing": row.pop("handlingStatus")
+            else: row["handlingStatus"] = value
+        rows[4]["needsAttention"] = False
+        rows[5]["handlingStatus"] = "ignored"
+        rows[6]["resolved"] = True
+        client = Mock()
+        client.query_job.side_effect = lambda uid: job(uid, "error")
+        recovery.reconcile_pending(rows, [], {}, client)
+        self.assertEqual({c.args[0] for c in client.query_job.call_args_list}, {"0", "1", "2", "3"})
+
+    def test_fifty_records_are_all_checked_newest_first_without_queue(self):
+        rows = [anomaly(str(i)) for i in range(50)]
+        for i, row in enumerate(rows): row["job"]["triggerTime"] = f"2026-10-10 10:{i:02d}:00"
+        client = Mock()
+        client.query_job.side_effect = lambda uid: job(uid, "error")
+        queue = {"remaining": ["0"]}
+        _, stats = recovery.reconcile_pending(rows, [], {}, client, queue)
+        self.assertEqual([c.args[0] for c in client.query_job.call_args_list], [str(i) for i in reversed(range(50))])
+        self.assertEqual(stats["deferred"], 0)
+        self.assertEqual(queue["remaining"], [])
+
+    def test_fifty_one_rotates_after_failure_and_new_records_do_not_starve_tail(self):
+        rows = [anomaly(str(i)) for i in range(51)]
+        for i, row in enumerate(rows): row["job"]["triggerTime"] = f"2026-10-10 10:{i:02d}:00"
         client = Mock()
         client.query_job.side_effect = RuntimeError("offline")
-        with patch.object(recovery, "QUERY_LIMIT", 1):
-            for _ in range(3):
-                recovery.reconcile_pending(rows, [], {}, client)
-        self.assertEqual({call.args[0] for call in client.query_job.call_args_list}, {"0", "1", "2"})
+        queue = {}
+        _, stats = recovery.reconcile_pending(rows, [], {}, client, queue)
+        self.assertEqual(stats["queried"], 50)
+        self.assertEqual(queue["remaining"], ["0"])
+        # Simulate restart and a new anomaly arriving ahead of the remaining old one.
+        queue = json.loads(json.dumps(queue))
+        new = anomaly("new")
+        new["job"]["triggerTime"] = "2026-10-10 11:00:00"
+        rows.append(new)
+        client.reset_mock()
+        recovery.reconcile_pending(rows, [], {}, client, queue)
+        self.assertEqual([c.args[0] for c in client.query_job.call_args_list], ["0"])
+        client.reset_mock()
+        recovery.reconcile_pending(rows, [], {}, client, queue)
+        self.assertEqual(client.query_job.call_args_list[0].args[0], "new")
 
-    def test_budget_defers_remaining_queries(self):
+    def test_queue_skips_records_handled_since_previous_round(self):
+        rows = [anomaly(str(i)) for i in range(53)]
+        queue = {"remaining": ["0", "1", "2"]}
+        rows[0]["handlingStatus"] = "ignored"
         client = Mock()
-        with patch.object(recovery.time, "monotonic", side_effect=[0, 61]):
-            _, stats = recovery.reconcile_pending([anomaly()], [], {}, client)
-        self.assertEqual(stats["deferred"], 1)
-        client.query_job.assert_not_called()
+        client.query_job.side_effect = lambda uid: job(uid, "error")
+        recovery.reconcile_pending(rows, [], {}, client, queue)
+        self.assertEqual([c.args[0] for c in client.query_job.call_args_list], ["1", "2"])
+
+    def test_changed_batch_size_preserves_rotation_and_full_sync_bypasses_it(self):
+        rows = [anomaly(str(i)) for i in range(7)]
+        queue = {}
+        client = Mock()
+        client.query_job.side_effect = lambda uid: job(uid, "error")
+        recovery.reconcile_pending(rows, [], {}, client, queue, batch_size=2)
+        self.assertEqual(client.query_job.call_count, 2)
+        remaining = list(queue["remaining"])
+        client.reset_mock()
+        recovery.reconcile_pending(rows, [], {}, client, queue, batch_size=3)
+        self.assertEqual([c.args[0] for c in client.query_job.call_args_list], remaining[:3])
+        client.reset_mock()
+        recovery.reconcile_pending(rows, [], {}, client, queue, batch_size=10)
+        self.assertEqual(client.query_job.call_count, 7)
+        self.assertEqual(queue["remaining"], [])
+        client.reset_mock()
+        recovery.reconcile_pending(rows, [], {}, client, queue, full=True, batch_size=1)
+        self.assertEqual(client.query_job.call_count, 7)
+
+    def test_full_sync_ignores_batch_limit_and_clears_rotation(self):
+        rows = [anomaly(str(i)) for i in range(75)]
+        client = Mock()
+        client.query_job.side_effect = lambda uid: job(uid)
+        queue = {"remaining": ["0"]}
+        _, stats = recovery.reconcile_pending(rows, [], {}, client, queue, full=True)
+        self.assertEqual(stats["resolved"], 75)
+        self.assertEqual(stats["deferred"], 0)
+        self.assertEqual(client.query_job.call_count, 75)
+        self.assertEqual(queue["remaining"], [])
 
     def test_concurrent_handling_and_recycle_are_preserved(self):
         snapshot = [anomaly("a"), anomaly("b"), anomaly("c")]
@@ -119,6 +187,18 @@ class RecoveryTests(unittest.TestCase):
 
 
 class ScanIntegrationTests(unittest.TestCase):
+    def test_cli_save_failure_preserves_record_and_reports_diagnostic(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(storage, "DATA_DIR", Path(directory)), patch.object(storage, "ensure_layout"), patch.object(cli, "_print") as output:
+            original = anomaly()
+            storage.write_ndjson("anomalies.ndjson", [original])
+            with patch.object(storage.os, "replace", side_effect=PermissionError(13, "synthetic-sensitive-message")), patch.object(storage, "WRITE_RETRY_SECONDS", 0):
+                self.assertEqual(cli.main(["handle", "--job", "day-10", "--value", "resolved"]), 1)
+            self.assertEqual(storage.read_ndjson("anomalies.ndjson"), [original])
+            diagnostic = storage.read_ndjson("operation_errors.ndjson")[0]
+            self.assertEqual(diagnostic["source"], "cli:handle")
+            self.assertIn(diagnostic["id"], output.call_args.args[0]["error"])
+            self.assertNotIn("synthetic-sensitive-message", json.dumps(diagnostic))
+
     def test_scan_queries_missing_pending_job_before_ai_and_persists_resolution(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(storage, "DATA_DIR", Path(directory)), patch.object(storage, "ensure_layout"), patch.object(monitor, "housekeeping"), patch.object(monitor, "load_settings", return_value={}), patch.object(monitor, "YingdaoClient") as factory, patch.object(monitor, "analyze") as ai:
             storage.write_ndjson("anomalies.ndjson", [anomaly()])
@@ -141,6 +221,52 @@ class ScanIntegrationTests(unittest.TestCase):
             factory.return_value.list_jobs.return_value = [job("day-10", "error")]
             monitor.run_scan(force=True, analyze_ai=False)
             self.assertEqual(storage.read_ndjson("anomalies.ndjson"), [])
+
+    def test_scan_persists_rotation_only_after_anomalies_saved(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(storage, "DATA_DIR", Path(directory)), patch.object(storage, "ensure_layout"), patch.object(monitor, "housekeeping"), patch.object(monitor, "load_settings", return_value={}), patch.object(monitor, "YingdaoClient") as factory:
+            storage.write_ndjson("anomalies.ndjson", [anomaly(str(i)) for i in range(51)])
+            factory.return_value.list_jobs.return_value = []
+            factory.return_value.query_job.side_effect = RuntimeError("offline")
+            monitor.run_scan(force=True, analyze_ai=False)
+            queue = storage.read_json("recovery_queue.json", {})
+            self.assertEqual(len(queue["remaining"]), 1)
+            failed_id = queue["remaining"][0]
+            factory.return_value.query_job.reset_mock()
+            with patch.object(monitor, "write_ndjson", side_effect=OSError("disk failure")):
+                with self.assertRaises(OSError): monitor.run_scan(force=True, analyze_ai=False)
+            self.assertEqual(storage.read_json("recovery_queue.json", {}), queue)
+            self.assertEqual(factory.return_value.query_job.call_args.args[0], failed_id)
+
+    def test_manual_sync_preserves_concurrent_handling_and_does_not_scan_or_ai(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(storage, "DATA_DIR", Path(directory)), patch.object(storage, "ensure_layout"), patch.object(monitor, "YingdaoClient") as factory, patch.object(monitor, "analyze") as ai:
+            storage.write_ndjson("anomalies.ndjson", [anomaly("a"), anomaly("b"), anomaly("c")])
+            storage.write_json("monitor_state.json", {"completedThrough": "keep"})
+            def query(uid):
+                if uid == "a":
+                    with storage.anomaly_transaction():
+                        live = storage.read_ndjson("anomalies.ndjson")
+                        apply_handling_status(live, "a", "ignored")
+                        storage.write_ndjson("recycle_bin.ndjson", [live[1]])
+                        storage.write_ndjson("anomalies.ndjson", [live[0], live[2]])
+                return job(uid)
+            factory.return_value.query_job.side_effect = query
+            result = monitor.sync_pending()
+            saved = {r["job"]["jobUuid"]: r for r in storage.read_ndjson("anomalies.ndjson")}
+            self.assertEqual(saved["a"]["handlingStatus"], "ignored")
+            self.assertNotIn("b", saved)
+            self.assertTrue(saved["c"]["resolved"])
+            self.assertEqual(saved["c"]["resolution"]["source"], "manual_sync")
+            self.assertEqual(storage.read_json("monitor_state.json", {}), {"completedThrough": "keep"})
+            factory.return_value.list_jobs.assert_not_called()
+            factory.return_value.retry_job.assert_not_called()
+            ai.assert_not_called()
+            self.assertEqual(result["recoverySync"]["eligible"], 3)
+            self.assertEqual(result["recoverySync"]["resolved"], 1)
+
+    def test_sync_cli_dispatches_without_force_scan(self):
+        with patch.object(cli, "sync_pending", return_value={"ok": True}) as sync, patch.object(cli, "_print"):
+            self.assertEqual(cli.main(["sync"]), 0)
+            sync.assert_called_once_with()
 
     def test_file_lock_serializes_a_second_process(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(storage, "DATA_DIR", Path(directory)), patch.object(storage, "ensure_layout"):
@@ -170,6 +296,20 @@ class ScanIntegrationTests(unittest.TestCase):
             with storage.anomaly_transaction():
                 with storage.anomaly_transaction():
                     self.assertTrue(storage.read_ndjson("anomalies.ndjson")[0]["resolved"])
+
+    def test_conditional_handling_rejects_changed_revision_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(storage, "DATA_DIR", Path(directory)), patch.object(storage, "ensure_layout"), patch.object(cli, "_print"):
+            row = anomaly(handling="resolved")
+            row["handlingUpdatedAt"] = "new-version"
+            storage.write_ndjson("anomalies.ndjson", [row])
+            args = ["handle", "--job", "day-10", "--value", "pending", "--expected", "resolved", "--expected-updated-at", "old-version"]
+            self.assertEqual(cli.main(args), 1)
+            self.assertEqual(storage.read_ndjson("anomalies.ndjson"), [row])
+            args[-1] = "new-version"
+            self.assertEqual(cli.main(args), 0)
+            saved = storage.read_ndjson("anomalies.ndjson")[0]
+            self.assertEqual(saved["handlingStatus"], "pending")
+            self.assertNotEqual(saved["handlingUpdatedAt"], "new-version")
 
 
 class ApiValidationTests(unittest.TestCase):

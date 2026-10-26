@@ -20,9 +20,21 @@ def chain_for(job_uuid: str) -> tuple[str, dict]:
 def retry_count(job_uuid: str) -> int: return int(chain_for(job_uuid)[1].get("attempts", 0))
 
 
+def _automatic_count(chain: dict) -> int:
+    history = chain.get("history", [])
+    # Explicit manual entries never consume AI quota. Treat legacy entries
+    # without a mode, or missing history, conservatively as automatic attempts.
+    return sum(entry.get("mode") != "manual" for entry in history) + max(0, int(chain.get("attempts", 0)) - len(history))
+
+
+def automatic_retry_count(job_uuid: str) -> int:
+    return _automatic_count(chain_for(job_uuid)[1])
+
+
 def _execute(job: dict, mode: str, settings: dict) -> dict:
-    root, chain = chain_for(str(job.get("jobUuid"))); maximum = int(settings.get("max_auto_retries", 2))
-    if int(chain.get("attempts", 0)) >= maximum: raise RuntimeError(f"已达到最大重试次数 {maximum}")
+    root, chain = chain_for(str(job.get("jobUuid")))
+    if mode == "ai_auto" and _automatic_count(chain) >= int(settings.get("max_auto_retries", 2)):
+        raise RuntimeError(f"已达到最大自动重试次数 {settings.get('max_auto_retries', 2)}")
     data = YingdaoClient().retry_job(str(job.get("jobUuid")))
     new_uuid = str(data.get("jobUuid") or data.get("newJobUuid") or "")
     chain["attempts"] = int(chain.get("attempts", 0)) + 1; chain["current_job_uuid"] = new_uuid or str(job.get("jobUuid"))
@@ -35,6 +47,6 @@ def manual_retry(job: dict, settings: dict) -> dict: return _execute(job, "manua
 
 
 def automatic_retry(job: dict, settings: dict, all_rows: list[dict], analysis: dict) -> dict:
-    count = retry_count(str(job.get("jobUuid"))); reasons = retry_guards(job, settings, all_rows, analysis, count)
+    count = automatic_retry_count(str(job.get("jobUuid"))); reasons = retry_guards(job, settings, all_rows, analysis, count)
     if reasons: return {"accepted": False, "blocked_reasons": reasons, "attempt": count}
     return _execute(job, "ai_auto", settings)

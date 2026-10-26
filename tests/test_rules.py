@@ -1,11 +1,46 @@
 import unittest
+from datetime import date
 
-from rpa_monitor.rules import apply_handling_status, annotate_attention, filter_anomaly_view, normalize_job, retry_guards, task_name
+from rpa_monitor.rules import apply_handling_status, apply_handling_status_before, annotate_attention, filter_anomaly_view, normalize_job, retry_guards, task_name
 from rpa_monitor.yingdao import status_cn
 from rpa_monitor.codex_ai import _failure_message, _replace_env_value
 
 
 class RuleTests(unittest.TestCase):
+    def test_cancelled_unstarted_child_in_same_plan_occurrence_needs_attention(self):
+        rows = [{"jobUuid": "a", "taskName": "plan", "robotUuid": "app-a", "triggerTime": "2026-10-21 08:10:00", "status": "finish"},
+                {"jobUuid": "b", "taskName": "plan", "robotUuid": "app-b", "triggerTime": "2026-10-21 08:10:00", "status": "cancel"}]
+        annotate_attention(rows)
+        self.assertTrue(rows[1]["needsAttention"])
+        self.assertEqual(rows[1]["status"], "cancel")
+        self.assertEqual(rows[1]["executionIssue"], "subtask_not_executed")
+        self.assertFalse(rows[1]["aiEligible"])
+        self.assertFalse(rows[0]["needsAttention"])
+        self.assertTrue(any("子任务未执行" in reason for reason in retry_guards(rows[1], {}, rows, {}, 0)))
+
+    def test_unexecuted_rule_does_not_mix_days_apps_or_already_started_and_loop_jobs(self):
+        import copy
+        base = [{"taskName": "plan", "robotUuid": "a", "triggerTime": "2026-10-21 08:10:00", "status": "finish"},
+                {"taskName": "plan", "robotUuid": "b", "triggerTime": "2026-10-21 08:10:00", "status": "cancel"}]
+        for changes in ({"triggerTime": "2026-10-20 08:10:00"}, {"robotUuid": "a"}, {"taskName": "other"},
+                        {"startTime": "2026-10-21 08:11:00"}, {"status": "running"}, {"status": "stopped"}):
+            with self.subTest(changes=changes):
+                rows = copy.deepcopy(base)
+                rows[1].update(changes)
+                self.assertFalse(annotate_attention(rows)[1]["needsAttention"])
+        for row in base:
+            row["taskName"] = "10min_plan"
+        self.assertFalse(annotate_attention(base)[1]["needsAttention"])
+
+    def test_finished_child_clears_current_issue_markers(self):
+        rows = [{"taskName": "plan", "robotUuid": "a", "triggerTime": "2026-10-21 08:10:00", "status": "finish"},
+                {"taskName": "plan", "robotUuid": "b", "triggerTime": "2026-10-21 08:10:00", "status": "cancel"}]
+        annotate_attention(rows)
+        rows[1]["status"] = "finish"
+        annotate_attention(rows)
+        self.assertNotIn("executionIssue", rows[1])
+        self.assertFalse(rows[1]["needsAttention"])
+
     def test_loop_attention_starts_at_five(self):
         rows = [{"jobUuid": str(i), "taskName": "10min_demo", "robotUuid": "r1", "status": "error", "triggerTime": f"2026-09-15T08:{i:02d}:00"} for i in range(1, 6)]
         result = annotate_attention(rows)
@@ -46,6 +81,18 @@ class RuleTests(unittest.TestCase):
         self.assertFalse(rows[0]["resolved"])
         self.assertTrue(apply_handling_status(rows, "one", "resolved"))
         self.assertTrue(rows[0]["resolved"])
+
+    def test_handling_status_before_updates_only_older_records(self):
+        rows = [
+            {"handlingStatus": "pending", "resolved": False, "job": {"triggerTime": "2026-09-29T23:59:59+08:00"}},
+            {"handlingStatus": "pending", "resolved": False, "job": {"triggerTime": "2026-09-30T00:00:00+08:00"}},
+            {"handlingStatus": "pending", "resolved": False, "job": {"triggerTime": "invalid"}},
+        ]
+        matched, changed = apply_handling_status_before(rows, date(2026, 9, 30), "resolved")
+        self.assertEqual((matched, changed), (1, 1))
+        self.assertTrue(rows[0]["resolved"])
+        self.assertFalse(rows[1]["resolved"])
+        self.assertFalse(rows[2]["resolved"])
 
     def test_advanced_api_job_uses_robot_name(self):
         job = normalize_job({

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 from pathlib import Path
 
@@ -14,7 +16,8 @@ ENV_FILE = AUTOMATION_DIR / ".env"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 
 DEFAULT_SETTINGS = {
-    "read_roster": True, "start_time": "08:00", "end_time": "17:30", "frequency_minutes": 10,
+    "loop_error_threshold": 5,
+    "read_roster": True, "start_time": "08:00", "end_time": "17:30", "frequency_minutes": 10, "recovery_batch_size": 50,
     "ai_auto_retry": False, "max_auto_retries": 2, "block_if_same_task_running": True,
     "block_high_risk_keywords": True, "block_if_evidence_insufficient": True,
     "require_recent_success": True, "retry_timeout_minutes": 45,
@@ -45,18 +48,80 @@ def read_dotenv() -> dict[str, str]:
 def env(name: str, default: str = "") -> str: return read_dotenv().get(name, default)
 
 
+def recovery_batch_size(value=50) -> int:
+    try:
+        if isinstance(value, bool): return 50
+        return max(1, min(1000, int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return 50
+
+
+def loop_error_threshold(value=5) -> int:
+    try:
+        if isinstance(value, bool): return 5
+        return max(1, min(1000, int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return 5
+
+
 def load_settings() -> dict:
     ensure_layout(); result = dict(DEFAULT_SETTINGS)
     try:
         saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8-sig"))
         if isinstance(saved, dict): result.update(saved)
     except Exception: pass
+    result["recovery_batch_size"] = recovery_batch_size(result.get("recovery_batch_size"))
+    result["loop_error_threshold"] = loop_error_threshold(result.get("loop_error_threshold"))
+    result["codex_model"] = env("CODEX_MODEL", "gpt-5.6-luna")
+    result["codex_models"] = codex_models(result["codex_model"])
     return result
 
 
 def save_settings(value: dict) -> None:
     ensure_layout(); merged = dict(DEFAULT_SETTINGS); merged.update(value)
+    model = merged.pop("codex_model", None)
+    merged.pop("codex_models", None)
+    if model is not None:
+        model = validate_codex_model(model)
+    merged["recovery_batch_size"] = recovery_batch_size(merged.get("recovery_batch_size"))
+    merged["loop_error_threshold"] = loop_error_threshold(merged.get("loop_error_threshold"))
     temp = SETTINGS_FILE.with_suffix(".tmp"); temp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8"); temp.replace(SETTINGS_FILE)
+    if model is not None:
+        save_codex_model(model)
 
 
 ensure_layout()
+
+
+def validate_codex_model(value) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value.strip()):
+        raise ValueError("Codex模型标识不能为空，且只能包含字母、数字、点、下划线、连字符、冒号和斜杠")
+    return value.strip()
+
+
+def codex_models(current: str) -> list[str]:
+    cache = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "models_cache.json"
+    models = []
+    try:
+        entries = json.loads(cache.read_text(encoding="utf-8-sig")).get("models", [])
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("visibility") == "list" and entry.get("slug"):
+                models.append(validate_codex_model(entry["slug"]))
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return list(dict.fromkeys([current, *models]))
+
+
+def save_codex_model(model: str) -> None:
+    from .storage import anomaly_transaction, _atomic_write_text
+    model = validate_codex_model(model)
+    with anomaly_transaction():
+        old = ENV_FILE.read_text(encoding="utf-8-sig") if ENV_FILE.exists() else ""
+        expression = r"(?m)^[ \t]*CODEX_MODEL[ \t]*=.*$"
+        replacement = "CODEX_MODEL=" + model
+        if re.search(expression, old):
+            updated = re.sub(expression, replacement, old)
+        else:
+            updated = old + ("\n" if old and not old.endswith("\n") else "") + replacement + "\n"
+        if updated != old:
+            _atomic_write_text(ENV_FILE, updated)
