@@ -8,7 +8,7 @@ from .rules import normalize_job
 
 
 STATUS_CN = {
-    "running": "运行中", "waiting": "等待调度", "wait": "等待调度", "pending": "等待调度", "queued": "等待调度",
+    "running": "运行中", "created": "等待调度", "waiting": "等待调度", "wait": "等待调度", "pending": "等待调度", "queued": "等待调度",
     "finish": "完成", "finished": "完成", "success": "完成", "completed": "完成",
     "stopping": "停止中", "cancelling": "停止中", "canceling": "停止中",
     "stop": "已停止", "stopped": "已停止", "cancel": "已停止", "cancelled": "已停止", "canceled": "已停止",
@@ -29,7 +29,7 @@ class YingdaoClient:
         if not self.key_id or not self.key_secret: raise RuntimeError(".env 缺少影刀 API 配置")
         self._token = ""
 
-    def _post(self, path: str, payload: dict, auth: bool = True) -> dict:
+    def _post(self, path: str, payload: dict, auth: bool = True, *, require_data: bool = True) -> dict:
         headers = {"Content-Type": "application/json"}
         if auth: headers["Authorization"] = "Bearer " + self.token()
         req = Request(self.base + path, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers)
@@ -39,7 +39,7 @@ class YingdaoClient:
             result = json.loads(response.read().decode("utf-8"))
         if not result.get("success") or result.get("code") not in (None, 0, 200):
             raise RuntimeError(f"影刀接口失败 code={result.get('code')} message={result.get('message') or result.get('msg') or 'unknown'}")
-        if "data" not in result or result["data"] is None:
+        if require_data and ("data" not in result or result["data"] is None):
             raise RuntimeError("影刀接口缺少有效 data")
         return result
 
@@ -84,7 +84,9 @@ class YingdaoClient:
         job["statusCn"] = status_cn(job.get("status")); return normalize_job(job)
 
     def retry_job(self, job_uuid: str) -> dict:
-        return self._post("/oapi/dispatch/v2/job/retry", {"jobUuid": job_uuid}).get("data") or {}
+        # Retry is an acknowledgement, not a record query: a successful response
+        # may omit data and does not necessarily allocate a new execution ID.
+        return self._post("/oapi/dispatch/v2/job/retry", {"jobUuid": job_uuid}, require_data=False).get("data") or {}
 
     def download_screenshot(self, url: str, job_uuid: str) -> str:
         if not url: return ""

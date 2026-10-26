@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .config import AUTOMATION_DIR, ENV_FILE, PROJECT_DIR, env
+from .storage import anomaly_transaction, _atomic_write_text
 from .rules import is_loop_task, normalize_job, task_name
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -85,10 +86,9 @@ def initialize_analysis_session() -> dict:
             analysis = json.loads(output.read_text(encoding="utf-8-sig"))
         except Exception as exc:
             raise CodexUnavailable("Codex初始化结果不是有效JSON") from exc
-    old = ENV_FILE.read_text(encoding="utf-8-sig") if ENV_FILE.exists() else ""
-    temp_env = ENV_FILE.with_suffix(".tmp")
-    temp_env.write_text(_replace_env_value(old, "CODEX_SESSION_ID", session_id), encoding="utf-8")
-    temp_env.replace(ENV_FILE)
+    with anomaly_transaction():
+        old = ENV_FILE.read_text(encoding="utf-8-sig") if ENV_FILE.exists() else ""
+        _atomic_write_text(ENV_FILE, _replace_env_value(old, "CODEX_SESSION_ID", session_id))
     return {"ok": True, "model": model, "schemaValidated": isinstance(analysis, dict)}
 
 

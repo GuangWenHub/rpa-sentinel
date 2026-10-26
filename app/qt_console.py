@@ -4,6 +4,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -12,10 +14,11 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from PySide6.QtCore import QObject, QPoint, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QColor, QCursor, QFont, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtCore import QLockFile, QObject, QPoint, Qt, QThread, QTimer, QEvent, Signal, Slot
+from PySide6.QtGui import QAction, QBrush, QColor, QCursor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QAbstractButton,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -49,7 +52,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from rpa_monitor.config import DATA_DIR
 from rpa_monitor.rules import task_name as normalized_task_name
+from rpa_monitor.storage import record_diagnostic
 
 
 APP_STYLE = """
@@ -122,6 +127,15 @@ def calculate_next_due(now: datetime, settings: dict) -> datetime | None:
         return None
 
 
+def should_start_scheduled_scan(now: datetime, settings: dict, next_due: datetime | None, scan_in_progress: bool) -> bool:
+    return bool(
+        not scan_in_progress
+        and not settings.get("paused")
+        and next_due
+        and now >= next_due
+    )
+
+
 def display_row(record: dict, wrapped: bool) -> dict:
     job = record.get("job", {}) if wrapped else record
     analysis = record.get("analysis") or {} if wrapped else {}
@@ -129,6 +143,7 @@ def display_row(record: dict, wrapped: bool) -> dict:
         "failed_waiting": "待人工判断",
         "done": "已分析",
         "skipped_loop": "循环任务不分析",
+        "skipped_not_executed": "未执行，待人工核对",
         "filtered": "未达关注条件",
         "pending": "待分析",
     }.get(text(record.get("aiState")), text(record.get("aiState")))
@@ -147,7 +162,7 @@ def display_row(record: dict, wrapped: bool) -> dict:
         "consecutive": text(job.get("consecutiveErrorCount")),
         "ai_state": ai_state,
         "ai_result": ai_result or ai_state,
-        "summary": text(analysis.get("summary") or job.get("remark") or job.get("message")),
+        "summary": text(job.get("issueSummary") or analysis.get("summary") or job.get("remark") or job.get("message")),
         "resolved": bool(record.get("resolved")) if wrapped else False,
         "handling": handling,
         "screenshot": text(job.get("screenshotPath")),
@@ -188,6 +203,69 @@ class FilterHeader(QHeaderView):
         super().mousePressEvent(event)
 
 
+class WindowsProcessTree:
+    """Own only a worker's suspended process and the children it later creates."""
+
+    def __init__(self, process=None):
+        import ctypes
+        from ctypes import wintypes
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [
+                ("process_time", ctypes.c_longlong), ("job_time", ctypes.c_longlong),
+                ("flags", wintypes.DWORD), ("min_ws", ctypes.c_size_t),
+                ("max_ws", ctypes.c_size_t), ("active", wintypes.DWORD),
+                ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+                ("scheduling", wintypes.DWORD),
+            ]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [
+                ("basic", BasicLimits), ("io", ctypes.c_ulonglong * 6),
+                ("process_memory", ctypes.c_size_t), ("job_memory", ctypes.c_size_t),
+                ("peak_process_memory", ctypes.c_size_t), ("peak_job_memory", ctypes.c_size_t),
+            ]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        self.kernel = kernel
+        self.handle = kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            limits = ExtendedLimits()
+            limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not kernel.AssignProcessToJobObject(self.handle, int(process._handle) if process is not None else kernel.GetCurrentProcess()):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if process is None:
+                return
+            native = ctypes.WinDLL("ntdll")
+            native.NtResumeProcess.argtypes = [wintypes.HANDLE]
+            native.NtResumeProcess.restype = ctypes.c_long
+            if native.NtResumeProcess(int(process._handle)) < 0:
+                raise RuntimeError("无法启动已托管的后台进程")
+        except Exception:
+            self.close()
+            raise
+
+    def terminate(self, exit_code=0):
+        if self.handle and not self.kernel.TerminateJobObject(self.handle, exit_code):
+            raise RuntimeError("无法结束巡检进程树")
+
+    def close(self):
+        if self.handle:
+            self.kernel.CloseHandle(self.handle)
+            self.handle = None
+
+
 class CliWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
@@ -195,6 +273,20 @@ class CliWorker(QObject):
     def __init__(self, arguments: list[str]):
         super().__init__()
         self.arguments = arguments
+        self.stop_requested = threading.Event()
+        self.stop_deadline = 0.0
+
+    def request_stop(self, grace_seconds: float = 0):
+        # Called directly from the UI: the worker event loop is busy communicating.
+        self.stop_deadline = time.monotonic() + max(0, grace_seconds)
+        self.stop_requested.set()
+
+    @staticmethod
+    def stop_process(process, tree=None):
+        if tree:
+            tree.close()
+        if process.poll() is None:
+            process.kill()
 
     def run(self) -> None:
         environment = os.environ.copy()
@@ -202,25 +294,107 @@ class CliWorker(QObject):
         environment["PYTHONUTF8"] = "1"
         environment["PYTHONIOENCODING"] = "utf-8"
         try:
-            result = subprocess.run(
+            if self.stop_requested.is_set() and time.monotonic() >= self.stop_deadline:
+                raise RuntimeError("程序退出，后台操作已取消")
+            process = subprocess.Popen(
                 [sys.executable, "-m", "rpa_monitor.cli", *self.arguments],
                 cwd=ROOT,
                 env=environment,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                               | (0x4 if os.name == "nt" else 0)),  # CREATE_SUSPENDED
             )
-            lines = [line for line in result.stdout.splitlines() if line.strip()]
+            cancelled = False
+            tree = None
+            try:
+                if os.name == "nt":
+                    tree = WindowsProcessTree(process)
+                while True:
+                    if self.stop_requested.is_set() and time.monotonic() >= self.stop_deadline:
+                        self.stop_process(process, tree)
+                        cancelled = True
+                    try:
+                        stdout, stderr = process.communicate(timeout=0.2 if not cancelled else 2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if cancelled:
+                            raise RuntimeError("后台进程取消后未及时释放输出管道")
+                if cancelled:
+                    raise RuntimeError("程序退出，后台操作已取消")
+            finally:
+                if process.poll() is None:
+                    self.stop_process(process, tree)
+                    process.wait(timeout=5)
+                if tree:
+                    tree.close()
+                for stream in (process.stdout, process.stderr):
+                    if stream:
+                        stream.close()
+            lines = [line for line in stdout.splitlines() if line.strip()]
             if not lines:
-                raise RuntimeError("后台程序没有返回数据。" + result.stderr.strip())
+                raise RuntimeError("后台程序没有返回数据。" + stderr.strip())
             payload = json.loads(lines[-1])
-            if result.returncode or (isinstance(payload, dict) and payload.get("ok") is False):
-                raise RuntimeError(text(payload.get("error")) or result.stderr.strip() or "后台操作失败")
+            if process.returncode or (isinstance(payload, dict) and payload.get("ok") is False):
+                raise RuntimeError(text(payload.get("error")) or stderr.strip() or "后台操作失败")
             self.finished.emit(payload)
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+class HandlingUpdateQueue:
+    def __init__(self):
+        self.pending: dict[str, str] = {}
+        self.active: tuple[str, str] | None = None
+        self.last_job_uuid = ""
+
+    def enqueue(self, job_uuid: str, value: str) -> None:
+        self.pending[job_uuid] = value
+        self.last_job_uuid = job_uuid
+
+    def take_next(self) -> tuple[str, str] | None:
+        if self.active or not self.pending:
+            return None
+        job_uuid = next(iter(self.pending))
+        self.active = (job_uuid, self.pending.pop(job_uuid))
+        return self.active
+
+    def complete(self) -> None:
+        self.active = None
+
+    def has_work(self) -> bool:
+        return bool(self.active or self.pending)
+
+    def displayed_value(self, job_uuid: str, confirmed: str) -> str:
+        if job_uuid in self.pending:
+            return self.pending[job_uuid]
+        if self.active and self.active[0] == job_uuid:
+            return self.active[1]
+        return confirmed
+
+
+def handling_history_icon(redo=False) -> QIcon:
+    pixmap = QPixmap(22, 22)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(QPen(QColor("#475569"), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    if redo:
+        painter.translate(22, 0)
+        painter.scale(-1, 1)
+    path = QPainterPath()
+    path.moveTo(5, 7)
+    path.cubicTo(21, 2, 23, 21, 9, 18)
+    path.moveTo(5, 7)
+    path.lineTo(6, 2)
+    path.moveTo(5, 7)
+    path.lineTo(10, 9)
+    painter.drawPath(path)
+    painter.end()
+    return QIcon(pixmap)
 
 
 class CommandHandler(QObject):
@@ -238,6 +412,18 @@ class CommandHandler(QObject):
         self.on_error(message)
 
 
+class DialogButtonTooltips(QObject):
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Show and isinstance(watched, QMessageBox):
+            for button in watched.buttons():
+                standard = watched.standardButton(button)
+                if standard in (QMessageBox.Yes, QMessageBox.Ok, QMessageBox.Save, QMessageBox.Retry):
+                    button.setToolTip("确认“" + watched.windowTitle() + "”中说明的操作；请先核对对象和影响。")
+                else:
+                    button.setToolTip("取消当前操作或关闭提示，不执行确认动作。")
+        return False
+
+
 class ZoomImageDialog(QDialog):
     def __init__(self, path: str, parent=None):
         super().__init__(parent)
@@ -245,6 +431,7 @@ class ZoomImageDialog(QDialog):
         self.resize(1100, 760)
         layout = QVBoxLayout(self)
         self.view = QGraphicsView()
+        self.view.setToolTip("滚轮放大或缩小截图；按住鼠标拖动查看其他区域。")
         self.view.setDragMode(QGraphicsView.ScrollHandDrag)
         self.scene = QGraphicsScene(self)
         self.view.setScene(self.scene)
@@ -292,6 +479,11 @@ class RecycleDialog(QDialog):
         close = QPushButton("关闭")
         restore = QPushButton("恢复选中记录")
         restore.setObjectName("Primary")
+        close.setToolTip("关闭回收站窗口，不改变记录状态。")
+        restore.setToolTip("将选中记录移回异常列表，保留原处理方式和证据。")
+        self.table.setToolTip("点击选择要恢复的记录，再点击恢复选中记录。")
+        for button in self.table.findChildren(QAbstractButton):
+            button.setToolTip("选择表格记录；恢复前请核对具体选中行。")
         close.clicked.connect(self.reject)
         restore.clicked.connect(self.restore)
         actions.addWidget(close)
@@ -314,16 +506,38 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1120, 700)
         self.start_hidden = start_hidden
         self.exit_requested = False
+        self.force_exit_callback = None
         self.current_view = "attention"
         self.rows: list[dict] = []
+        self.record_generation = 0
+        self.row_by_id: dict[str, dict] = {}
+        self.visible_row_by_id: dict[str, int] = {}
+        self.history_before = ""
+        self.history_has_more = False
+        self.history_loading = False
+        self.rendering_rows = False
+        self.details_timer = QTimer(self)
+        self.details_timer.setSingleShot(True)
+        self.details_timer.setInterval(150)
+        self.details_timer.timeout.connect(self.show_selected)
         self.column_filters: dict[int, str] = {}
         self.settings: dict = {}
         self.next_due: datetime | None = None
         self.last_scan_at: datetime | None = None
         self.scan_in_progress = False
+        self.sync_in_progress = False
+        self.bulk_loop_in_progress = False
+        self.last_sync_summary = ""
         self.refresh_in_progress = False
+        self.refresh_requested = False
+        self.refresh_requested_job_uuid = ""
         self.restore_job_uuid = ""
         self.restore_scroll_value: int | None = None
+        self.handling_updates = HandlingUpdateQueue()
+        self.handling_revision = 0
+        self.handling_undo: list[dict] = []
+        self.handling_redo: list[dict] = []
+        self.handling_history_active = None
         self.workers: set[tuple[QThread, CliWorker, CommandHandler]] = set()
         self.busy_count = 0
         self.exit_timer = QTimer(self)
@@ -331,7 +545,10 @@ class MainWindow(QMainWindow):
         self.exit_timer.timeout.connect(self._finish_exit_when_idle)
         self._build_ui()
         self._build_tray()
+        self._apply_tooltips()
         self._bind()
+        self.dialog_tooltips = DialogButtonTooltips(self)
+        QApplication.instance().installEventFilter(self.dialog_tooltips)
         self.scheduler = QTimer(self)
         self.scheduler.setInterval(1_000)
         self.scheduler.timeout.connect(self.on_schedule_tick)
@@ -370,6 +587,9 @@ class MainWindow(QMainWindow):
         side.addWidget(self.side_status)
         self.pause_button = QPushButton("暂停巡检")
         side.addWidget(self.pause_button)
+        self.exit_button = QPushButton("退出巡检")
+        self.exit_button.setToolTip("停止巡检并退出程序，结束本程序的后台Python、PowerShell及子进程；本地保存最多等待5秒。")
+        side.addWidget(self.exit_button)
         shell.addWidget(sidebar)
 
         self.pages = QStackedWidget()
@@ -428,8 +648,23 @@ class MainWindow(QMainWindow):
             self.view_buttons[key] = button
             toolbar.addWidget(button)
         toolbar.addSpacing(10)
+        self.undo_action = QAction(handling_history_icon(), "撤销", self)
+        self.redo_action = QAction(handling_history_icon(True), "重做", self)
+        self.undo_action.setShortcuts([QKeySequence("Ctrl+Z")])
+        self.redo_action.setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
+        self.undo_action.triggered.connect(lambda: self.replay_handling("undo"))
+        self.redo_action.triggered.connect(lambda: self.replay_handling("redo"))
+        for action in (self.undo_action, self.redo_action):
+            action.setEnabled(False)
+            self.addAction(action)
+            button = QToolButton()
+            button.setDefaultAction(action)
+            button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+            button.setFixedWidth(32)
+            toolbar.addWidget(button)
+        self.update_handling_history_actions()
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索任务、机器人或错误摘要")
+        self.search.setPlaceholderText("搜索已加载记录的任务、机器人或错误摘要")
         self.search.setClearButtonEnabled(True)
         self.search.setMinimumWidth(260)
         toolbar.addWidget(self.search, 1)
@@ -440,7 +675,14 @@ class MainWindow(QMainWindow):
         self.recycle_button = QPushButton("回收站")
         toolbar.addWidget(self.recycle_button)
         self.refresh_button = QPushButton("刷新")
+        self.refresh_button.setToolTip("重新读取本地记录并刷新当前列表；不会查询影刀或同步重试结果。")
         toolbar.addWidget(self.refresh_button)
+        self.sync_button = QPushButton("同步")
+        self.sync_button.setToolTip("查询影刀，全量补查需关注且未标注处理方式的异常（含空值）；确认原执行或明确重试链成功后标为已解决。不受页面时间范围和每轮补查数量限制，不触发重试或AI分析。")
+        toolbar.addWidget(self.sync_button)
+        self.ignore_loops_button = QPushButton("循环任务无需处理")
+        self.ignore_loops_button.setToolTip("将本地全部待处理循环异常一键标为无需处理，包括未加载的历史及未达关注阈值的记录；跳过已解决、已忽略和回收站记录。显示数量后确认，不删除记录、不操作影刀任务。批量操作不进入单条撤销历史。")
+        toolbar.addWidget(self.ignore_loops_button)
         layout.addLayout(toolbar)
 
         splitter = QSplitter(Qt.Vertical)
@@ -460,12 +702,14 @@ class MainWindow(QMainWindow):
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(40)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Fixed)
+        for column, width in ((0, 180), (2, 150), (3, 85), (4, 90)):
+            self.table.setColumnWidth(column, width)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(7, QHeaderView.Fixed)
-        self.table.setColumnWidth(7, 150)
+        self.table.setColumnWidth(7, 218)
         table_layout.addWidget(self.table)
         splitter.addWidget(table_panel)
         splitter.addWidget(self._build_detail_panel())
@@ -556,6 +800,18 @@ class MainWindow(QMainWindow):
         form.addRow("执行时段", time_row)
         self.roster = QCheckBox("按飞书排班日历判断当天是否执行（每天最多读取一次）")
         form.addRow("排班开关", self.roster)
+        self.recovery_batch = QSpinBox()
+        self.recovery_batch.setRange(1, 1000)
+        self.recovery_batch.setValue(50)
+        self.recovery_batch.setSuffix(" 条")
+        self.recovery_batch.setToolTip("需补查记录不超过此数量时每轮全量；超过时每轮按此数量轮转。手动同步始终全量补查。")
+        form.addRow("每轮补查数量", self.recovery_batch)
+        self.loop_threshold = QSpinBox()
+        self.loop_threshold.setRange(1, 1000)
+        self.loop_threshold.setValue(5)
+        self.loop_threshold.setSuffix(" 次")
+        self.loop_threshold.setToolTip("10min_、20min_ 循环任务连续异常达到此次数时开始报需关注异常（含第N次）；成功或其他非异常状态会打断计数。默认5次，保存后下一轮实际巡检生效，不调用AI或自动重试。")
+        form.addRow("循环任务连续异常告警阈值", self.loop_threshold)
         content_layout.addWidget(schedule)
 
         safety = self._settings_card("AI 分析与重试安全")
@@ -567,7 +823,7 @@ class MainWindow(QMainWindow):
         self.retry_timeout.setRange(1, 1440)
         self.retry_timeout.setSuffix(" 分钟")
         safety_form.addRow("自动重试", self.auto_retry)
-        safety_form.addRow("最大次数", self.max_retries)
+        safety_form.addRow("AI自动重试上限", self.max_retries)
         safety_form.addRow("超时时间", self.retry_timeout)
         self.guard_running = QCheckBox("同名任务正在运行时禁止自动重试")
         self.guard_risk = QCheckBox("命中高风险关键词时禁止自动重试")
@@ -592,6 +848,10 @@ class MainWindow(QMainWindow):
         codex_row.addWidget(self.codex_session_hint)
         codex_row.addStretch()
         safety_form.addRow("Codex 会话", codex_row)
+        self.codex_model = QComboBox()
+        self.codex_model.setEditable(True)
+        self.codex_model.setInsertPolicy(QComboBox.NoInsert)
+        safety_form.addRow("Codex 分析模型", self.codex_model)
         content_layout.addWidget(safety)
 
         notice = QLabel("排期重试目前仅保留框架：不会连接 PostgreSQL，不会读取甘特图，也不会启用排期队列。")
@@ -622,9 +882,11 @@ class MainWindow(QMainWindow):
 
     def _build_columns_menu(self):
         menu = QMenu(self)
+        menu.setToolTipsVisible(True)
         self.column_actions: list[QAction] = []
         for index, header in enumerate(self.headers):
             action = QAction(header, self, checkable=True, checked=True)
+            action.setToolTip("显示或隐藏“" + header + "”列；保存设置后下次启动仍使用此选择。")
             action.toggled.connect(lambda visible, column=index: self.set_column_visible(column, visible))
             menu.addAction(action)
             self.column_actions.append(action)
@@ -641,6 +903,9 @@ class MainWindow(QMainWindow):
         pause = menu.addAction("暂停/继续巡检")
         menu.addSeparator()
         exit_action = menu.addAction("退出程序")
+        show.setToolTip("显示并激活巡检控制台窗口。")
+        pause.setToolTip("暂停或继续定时巡检，不退出程序。")
+        exit_action.setToolTip("停止巡检，最多等待本地保存5秒，然后结束本程序和全部后台子进程。")
         show.triggered.connect(self.restore_window)
         pause.triggered.connect(self.toggle_pause)
         exit_action.triggered.connect(self.exit_application)
@@ -648,16 +913,64 @@ class MainWindow(QMainWindow):
         self.tray.activated.connect(lambda reason: self.restore_window() if reason == QSystemTrayIcon.DoubleClick else None)
         self.tray.show()
 
+    def _apply_tooltips(self):
+        explanations = {
+            "monitor_nav": "打开运行看板，查看异常、运行记录和处理状态。",
+            "settings_nav": "打开巡检设置；修改后点击保存设置才会生效。",
+            "pause_button": "暂停或继续定时巡检；暂停不会退出程序，也不影响手动同步。",
+            "scan_button": "立即执行一轮巡检：读取新运行记录、跟踪运行中和等待调度任务至最终状态、补查未处理需关注异常，并执行符合规则的AI分析。",
+            "search": "按任务、执行机器人或错误摘要搜索已加载记录；更早的记录需先向下滚动加载。右侧叉号清空搜索。",
+            "columns_button": "勾选要显示的列，取消勾选隐藏该列；点击保存设置可保留列设置。",
+            "recycle_button": "查看已移入回收站的异常，并可恢复选中记录；回收站记录不参与补查。",
+            "start_time": "每天巡检开始时间，使用24小时制HH:mm，例如08:00；保存后生效。",
+            "end_time": "每天巡检结束时间，使用24小时制HH:mm，例如17:30；结束后停止定时巡检。",
+            "frequency": "定时巡检间隔，单位为分钟；保存后重新计算下次巡检时间。",
+            "roster": "启用后按飞书排班判断当天是否巡检，每天最多读取一次；关闭后每天按设定时段巡检。",
+            "auto_retry": "允许AI分析后自动重试，仅在所有安全条件通过时执行；默认关闭，循环任务和AI失败时禁止自动重试。",
+            "max_retries": "同一明确重试链允许的最大AI自动重试次数；手动重试不计入、不受此上限限制，仍需每次风险确认。达到AI上限后转人工处理。",
+            "retry_timeout": "自动重试策略的超时设置，单位为分钟；当前不会据此自动停止影刀任务。",
+            "guard_running": "启用后，同名任务正在运行时禁止自动重试，避免重复执行和排队冲突。",
+            "guard_risk": "启用后，任务名称或错误备注命中下方高风险关键词时禁止自动重试。",
+            "guard_evidence": "启用后，AI判断证据不足时禁止自动重试，保留人工判断。",
+            "guard_success": "启用后，同名任务最近3条执行记录中没有成功记录时禁止自动重试。",
+            "blacklist": "每行填写一个任务名；匹配黑名单的任务禁止自动重试，不影响异常展示和人工处理。",
+            "risk_words": "每行填写一个高风险关键词；启用关键词保护后，命中的任务禁止自动重试。",
+            "codex_session_button": "创建并验证新的专用Codex分析会话，成功后替换原会话ID；会发送脱敏测试请求，使用已保存的模型。仅切换模型无需更换会话。",
+            "codex_model": "选择Codex分析模型，也可输入完整模型标识。候选来自本机Codex缓存，当前配置始终保留；保存后下一次分析和会话初始化使用新模型，运行中的分析保持原模型。缓存不保证当前账号可用。",
+            "save_button": "保存巡检、补查、安全和显示设置，并将所选模型写入本机.env；随后重新计算巡检时间。",
+            "detail_text": "显示选中记录的原错误、AI分析和解决依据；只读，可选择复制文字。",
+            "screenshot": "点击打开原始异常截图；在大图中滚轮缩放、拖动查看。无截图时不打开预览。",
+        }
+        for name, explanation in explanations.items():
+            getattr(self, name).setToolTip(explanation)
+        if self.codex_model.lineEdit():
+            self.codex_model.lineEdit().setToolTip(explanations["codex_model"])
+        for field in (self.frequency, self.recovery_batch, self.loop_threshold, self.max_retries, self.retry_timeout):
+            field.lineEdit().setToolTip(field.toolTip())
+        for key, button in self.view_buttons.items():
+            button.setToolTip({"attention": "查看符合关注规则的异常，已解决记录继续灰色保留。", "errors": "查看全部已保存异常，包括未达到关注阈值的循环异常。", "all": "查看全部运行记录，包括运行、等待、成功、停止和异常。"}[key] + "首屏最近7天，向下滚动加载历史。")
+        self.table.setToolTip("选择一行查看详情；双击任务名称复制；右键异常可分析、重试或放入回收站。搜索、筛选仅覆盖已加载记录。")
+        for button in self.table.findChildren(QAbstractButton):
+            if button.objectName() == "qt_tableview_cornerbutton":
+                button.setToolTip("表格选择区域；当前使用单行选择，请点击具体记录查看详情或进行处理。")
+        self.filter_header.setToolTip("点击列标题右侧筛选标记，选择该列的值；选择全部取消该列筛选。")
+        for button in self.search.findChildren(QToolButton):
+            button.setToolTip("清空搜索文字，显示当前筛选条件下已加载的记录。")
+
     def _bind(self):
         self.monitor_nav.clicked.connect(lambda: self.pages.setCurrentIndex(0))
         self.settings_nav.clicked.connect(lambda: self.pages.setCurrentIndex(1))
         for key, button in self.view_buttons.items():
             button.clicked.connect(lambda checked=False, view=key: self.change_view(view))
         self.search.textChanged.connect(self.render_rows)
-        self.refresh_button.clicked.connect(self.refresh_records)
+        self.refresh_button.clicked.connect(lambda: self.refresh_records())
+        self.sync_button.clicked.connect(self.manual_sync)
+        self.ignore_loops_button.clicked.connect(self.ignore_pending_loops)
         self.scan_button.clicked.connect(self.manual_scan)
         self.recycle_button.clicked.connect(self.open_recycle)
         self.table.itemSelectionChanged.connect(self.show_selected)
+        self.table.verticalScrollBar().valueChanged.connect(self.maybe_load_history)
+        self.table.viewport().installEventFilter(self)
         self.table.cellDoubleClicked.connect(self.cell_double_clicked)
         self.table.customContextMenuRequested.connect(self.table_context_menu)
         self.filter_header.filter_requested.connect(self.open_column_filter)
@@ -665,18 +978,26 @@ class MainWindow(QMainWindow):
         self.save_button.clicked.connect(self.save_settings)
         self.codex_session_button.clicked.connect(self.initialize_codex_session)
         self.pause_button.clicked.connect(self.toggle_pause)
+        self.exit_button.clicked.connect(self.exit_application)
         QShortcut(QKeySequence.Refresh, self, activated=self.refresh_records)
 
     def run_cli(self, arguments: list[str], on_success, label: str, on_error=None):
+        if self.exit_requested and arguments[0] != "handle":
+            return
         self.busy_count += 1
         thread = QThread(self)
         worker = CliWorker(arguments)
+        if self.exit_requested:
+            worker.request_stop(max(0, self.exit_deadline - time.monotonic()))
         worker.moveToThread(thread)
 
         def finish(payload):
-            on_success(payload)
+            if not self.exit_requested or arguments[0] == "handle":
+                on_success(payload)
 
         def fail(message):
+            if self.exit_requested and arguments[0] != "handle":
+                return
             if on_error:
                 on_error(message)
             else:
@@ -707,9 +1028,15 @@ class MainWindow(QMainWindow):
 
     def settings_loaded(self, settings: dict):
         self.settings = settings
+        self.codex_model.clear()
+        self.codex_model.addItems(settings.get("codex_models") or [settings.get("codex_model", "gpt-5.6-luna")])
+        self.codex_model.setCurrentText(settings.get("codex_model", "gpt-5.6-luna"))
+        self.codex_session_hint.setText("专用 exec 会话 · 当前模型：" + self.codex_model.currentText())
         self.start_time.setText(text(settings.get("start_time", "08:00")))
         self.end_time.setText(text(settings.get("end_time", "17:30")))
         self.frequency.setValue(int(settings.get("frequency_minutes", 10)))
+        self.recovery_batch.setValue(int(settings.get("recovery_batch_size", 50)))
+        self.loop_threshold.setValue(int(settings.get("loop_error_threshold", 5)))
         self.roster.setChecked(bool(settings.get("read_roster", True)))
         self.auto_retry.setChecked(bool(settings.get("ai_auto_retry", False)))
         self.max_retries.setValue(int(settings.get("max_auto_retries", 2)))
@@ -767,9 +1094,12 @@ class MainWindow(QMainWindow):
         self.update_schedule_labels()
 
     def refresh_records(self, preserve_job_uuid: str = ""):
-        if self.refresh_in_progress:
+        if self.exit_requested:
+            return
+        if self.refresh_in_progress or self.history_loading or self.handling_updates.has_work() or self.bulk_loop_in_progress:
+            self.refresh_requested = True
             if preserve_job_uuid:
-                self.restore_job_uuid = preserve_job_uuid
+                self.refresh_requested_job_uuid = preserve_job_uuid
             return
         current = self.selected_row()
         self.restore_job_uuid = preserve_job_uuid or (current.get("job_uuid", "") if current else "")
@@ -778,26 +1108,108 @@ class MainWindow(QMainWindow):
         self.refresh_button.setEnabled(False)
         self.refresh_button.setText("刷新中…")
         self.subtitle.setText("正在刷新数据…")
-        self.run_cli(["data", "--view", self.current_view], self.records_loaded, "刷新数据", self.data_error)
+        self.record_generation += 1
+        view, revision, generation = self.current_view, self.handling_revision, self.record_generation
+        self.run_cli(
+            ["data", "--view", view, "--recent-days", "7", *(["--since", self.history_before] if self.history_before else [])],
+            lambda records: self.records_loaded(records, view, revision, generation),
+            "刷新数据", self.data_error,
+        )
+
+    def eventFilter(self, watched, event):
+        if hasattr(self, "table") and watched == self.table.viewport() and event.type() == QEvent.Wheel and event.angleDelta().y() < 0:
+            QTimer.singleShot(0, lambda: self.maybe_load_history(self.table.verticalScrollBar().value()))
+        return super().eventFilter(watched, event)
+
+    def maybe_load_history(self, value=None):
+        bar = self.table.verticalScrollBar()
+        if self.exit_requested or self.rendering_rows or self.history_loading or self.refresh_in_progress or self.handling_updates.has_work():
+            return
+        if not self.history_has_more or value is None or value < bar.maximum() - 2:
+            return
+        self.history_loading = True
+        view, revision, before, generation = self.current_view, self.handling_revision, self.history_before, self.record_generation
+        self.run_cli(["data", "--view", view, "--recent-days", "7", "--before", before],
+            lambda result: self.history_loaded(result, view, revision, generation), "加载更早记录", self.history_failed)
+
+    def history_failed(self, message):
+        self.history_loading = False
+        self.finish_refresh()
+        self.subtitle.setText("更早记录读取失败，可再次滚动重试：" + message)
+
+    def history_loaded(self, result, view, revision, generation=None):
+        self.history_loading = False
+        if self.exit_requested or view != self.current_view or revision != self.handling_revision or (generation is not None and generation != self.record_generation) or self.handling_updates.has_work():
+            self.finish_refresh()
+            return
+        self.history_before = result["nextBefore"]
+        self.history_has_more = result["hasMore"]
+        added = []
+        for raw in result["rows"]:
+            row = display_row(raw, view != "all")
+            if row["job_uuid"] not in self.row_by_id:
+                self.rows.append(row)
+                self.row_by_id[row["job_uuid"]] = row
+                added.append(row)
+        term = self.search.text().strip().lower()
+        visible = [row for row in added if (not term or term in (row["task_name"] + " " + row["robot"] + " " + row["summary"]).lower())
+                   and all(self._column_value(row, column) == val for column, val in self.column_filters.items())]
+        scroll = self.table.verticalScrollBar().value()
+        self.rendering_rows = True
+        self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
+        self._append_table_rows(visible)
+        self.table.blockSignals(False)
+        self.table.setUpdatesEnabled(True)
+        self.rendering_rows = False
+        self.table.verticalScrollBar().setValue(scroll)
+        self.total_value.setText(str(self.table.rowCount()))
+        self.update_cards()
+        self.subtitle.setText(f"已加载 {len(self.rows)} 条记录 · 向下滚动加载更早记录" if self.history_has_more else f"已加载 {len(self.rows)} 条记录 · 已无更早记录")
+        if self.refresh_requested:
+            self.finish_refresh()
+        elif not visible and self.history_has_more:
+            QTimer.singleShot(0, lambda: self.maybe_load_history(self.table.verticalScrollBar().value()))
 
     def data_error(self, message: str):
         self.finish_refresh()
         self.subtitle.setText("读取失败：" + message)
 
-    def records_loaded(self, records):
+    def records_loaded(self, records, view=None, revision=None, generation=None):
+        # A read started before a click must not replace newer handling states.
+        if (view is not None and view != self.current_view) or (
+            revision is not None and revision != self.handling_revision
+        ) or (generation is not None and generation != self.record_generation) or self.handling_updates.has_work():
+            self.refresh_requested = True
+            self.finish_refresh()
+            return
         try:
             wrapped = self.current_view != "all"
+            if isinstance(records, dict):
+                self.history_before = records["nextBefore"]
+                self.history_has_more = records["hasMore"]
+                records = records["rows"]
             self.rows = [display_row(row, wrapped) for row in records]
+            self.row_by_id = {row["job_uuid"]: row for row in self.rows}
             self.render_rows()
         finally:
             self.finish_refresh()
-        self.subtitle.setText(f"已读取 {len(self.rows)} 条记录 · 窗口关闭后仍在后台巡检")
+        self.subtitle.setText(f"已加载 {len(self.rows)} 条记录 · 向下滚动加载更早记录" if self.history_has_more else f"已加载 {len(self.rows)} 条记录 · 已无更早记录")
         self.update_cards()
+        if self.last_sync_summary:
+            self.subtitle.setText(self.subtitle.text() + " · " + self.last_sync_summary)
+        self.update_handling_history_actions()
 
     def finish_refresh(self):
         self.refresh_in_progress = False
+        self.update_handling_history_actions()
         self.refresh_button.setEnabled(True)
         self.refresh_button.setText("刷新")
+        if self.refresh_requested and not self.handling_updates.has_work():
+            self.refresh_requested = False
+            preserve_job_uuid = self.refresh_requested_job_uuid
+            self.refresh_requested_job_uuid = ""
+            QTimer.singleShot(0, lambda job_uuid=preserve_job_uuid: self.refresh_records(job_uuid))
 
     def render_rows(self):
         if not hasattr(self, "table"):
@@ -809,18 +1221,43 @@ class MainWindow(QMainWindow):
             and all(self._column_value(row, column) == value for column, value in self.column_filters.items())
         ]
         self.table.setSortingEnabled(False)
+        self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
         self.table.setRowCount(0)
+        self.visible_row_by_id.clear()
         selected_job_uuid = self.restore_job_uuid
         scroll_value = self.restore_scroll_value
+        self._append_table_rows(filtered)
+        self.table.blockSignals(False)
+        self.table.setUpdatesEnabled(True)
+        self.total_value.setText(str(len(filtered)))
+        restored = self.select_job(selected_job_uuid) if selected_job_uuid else False
+        if scroll_value is not None:
+            QTimer.singleShot(0, lambda value=scroll_value: self.restore_scroll(value))
+        self.restore_job_uuid = ""
+        self.restore_scroll_value = None
+        if not restored:
+            self.detail_meta.setText("选择一条记录查看详情")
+            self.detail_text.clear()
+            self.set_screenshot("")
+
+    def restore_scroll(self, value):
+        bar = self.table.verticalScrollBar()
+        bar.blockSignals(True)
+        bar.setValue(value)
+        bar.blockSignals(False)
+
+    def _append_table_rows(self, rows):
         values = ("trigger_time", "task_name", "robot", "status", "consecutive", "ai_result", "summary")
-        for row in filtered:
+        for row in rows:
             index = self.table.rowCount()
+            self.visible_row_by_id[row["job_uuid"]] = index
             self.table.insertRow(index)
             for column, key in enumerate(values):
                 item = QTableWidgetItem(text(row[key]))
                 item.setToolTip(text(row[key]) or "未记录")
                 if column == 0:
-                    item.setData(Qt.UserRole, row)
+                    item.setData(Qt.UserRole, row["job_uuid"])
                 if row["handling"] in ("resolved", "ignored"):
                     item.setForeground(QColor("#94a3b8"))
                     item.setBackground(QColor("#f1f5f9" if row["handling"] == "resolved" else "#fffbeb"))
@@ -833,16 +1270,6 @@ class MainWindow(QMainWindow):
             self.table.setItem(index, 7, handling_item)
             if row["wrapped"]:
                 self.table.setCellWidget(index, 7, self._handling_buttons(row))
-        self.total_value.setText(str(len(filtered)))
-        restored = self.select_job(selected_job_uuid) if selected_job_uuid else False
-        if scroll_value is not None:
-            QTimer.singleShot(0, lambda value=scroll_value: self.table.verticalScrollBar().setValue(value))
-        self.restore_job_uuid = ""
-        self.restore_scroll_value = None
-        if not restored:
-            self.detail_meta.setText("选择一条记录查看详情")
-            self.detail_text.clear()
-            self.set_screenshot("")
 
     def _handling_label(self, value: str) -> str:
         return {"resolved": "已解决", "ignored": "无需处理", "pending": "待处理", "": "—"}.get(value, value)
@@ -862,28 +1289,36 @@ class MainWindow(QMainWindow):
         layout.setSpacing(4)
         resolved = QPushButton("已解决")
         ignored = QPushButton("无需处理")
+        retry = QPushButton("重试")
         resolved.setObjectName("ResolveAction")
         ignored.setObjectName("IgnoreAction")
-        for button in (resolved, ignored):
+        retry.setObjectName("RowAction")
+        for button in (resolved, ignored, retry):
             button.setCheckable(True)
             button.setFixedHeight(28)
-            button.setToolTip(button.text())
-        resolved.setChecked(row["handling"] == "resolved")
-        ignored.setChecked(row["handling"] == "ignored")
+            button.setToolTip("标为已解决，保留原异常并灰色显示；再次点击恢复待处理。" if button is resolved else "标为无需处理，保留记录并停止自动补查；再次点击恢复待处理。")
+        retry.setCheckable(False)
+        retry.setToolTip("向影刀提交立即重试，需要本次风险确认；成功提交不等于运行完成，后续由巡检或同步确认结果。")
+        displayed = self.handling_updates.displayed_value(row["job_uuid"], row["handling"])
+        resolved.setChecked(displayed == "resolved")
+        ignored.setChecked(displayed == "ignored")
         resolved.clicked.connect(
             lambda checked, job=row["job_uuid"]: self.set_handling_status(job, "resolved" if checked else "pending")
         )
         ignored.clicked.connect(
             lambda checked, job=row["job_uuid"]: self.set_handling_status(job, "ignored" if checked else "pending")
         )
+        retry.clicked.connect(lambda checked=False, job=row["job_uuid"]: self.retry_row(job))
         layout.addWidget(resolved)
         layout.addWidget(ignored)
+        layout.addWidget(retry)
         return container
 
     def open_column_filter(self, column: int, position: QPoint):
         values = sorted({self._column_value(row, column) for row in self.rows}, reverse=column == 0)
         menu = QMenu(self)
         all_action = menu.addAction("全部")
+        all_action.setToolTip("取消本列筛选，保留其他列筛选和搜索条件。")
         all_action.setCheckable(True)
         all_action.setChecked(column not in self.column_filters)
         all_action.triggered.connect(lambda: self.apply_column_filter(column, None))
@@ -892,6 +1327,7 @@ class MainWindow(QMainWindow):
         for value in values:
             label = value if len(value) <= 48 else value[:45] + "…"
             action = menu.addAction(label)
+            action.setToolTip("只显示本列为“" + value + "”的已加载记录。")
             action.setCheckable(True)
             action.setChecked(value == current)
             action.triggered.connect(lambda checked=False, selected=value: self.apply_column_filter(column, selected))
@@ -917,21 +1353,29 @@ class MainWindow(QMainWindow):
         index = self.table.currentRow()
         if index < 0 or not self.table.item(index, 0):
             return None
-        return self.table.item(index, 0).data(Qt.UserRole)
+        return self.row_by_id.get(self.table.item(index, 0).data(Qt.UserRole))
 
-    def select_job(self, job_uuid: str) -> bool:
+    def select_job(self, job_uuid: str, update_details: bool = True) -> bool:
         if not job_uuid:
             return False
-        for index in range(self.table.rowCount()):
-            item = self.table.item(index, 0)
-            row = item.data(Qt.UserRole) if item else None
-            if row and row.get("job_uuid") == job_uuid:
-                self.table.selectRow(index)
-                self.show_selected()
-                return True
-        return False
+        current = self.selected_row()
+        if current and current.get("job_uuid") == job_uuid:
+            return True
+        index = self.visible_row_by_id.get(job_uuid)
+        if index is None:
+            return False
+        if not update_details:
+            self.table.blockSignals(True)
+        self.table.selectRow(index)
+        if not update_details:
+            self.table.blockSignals(False)
+            self.details_timer.start()
+        return True
 
     def show_selected(self):
+        self.details_timer.stop()
+        if self.exit_requested:
+            return
         row = self.selected_row()
         if not row:
             return
@@ -963,16 +1407,96 @@ class MainWindow(QMainWindow):
         self.screenshot.setPixmap(pixmap.scaled(360, 210, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def change_view(self, view: str):
+        self.record_generation += 1
+        self.history_before = ""
+        self.history_has_more = False
         self.current_view = view
         self.refresh_records()
 
-    def manual_scan(self):
+    def ignore_pending_loops(self):
+        if self.exit_requested or self.bulk_loop_in_progress:
+            return
+        if self.handling_updates.has_work():
+            self.subtitle.setText("处理方式正在保存，请保存完成后再批量操作")
+            return
+        self.bulk_loop_in_progress = True
+        self.ignore_loops_button.setEnabled(False)
+        self.table.setEnabled(False)
+        self.update_handling_history_actions()
+
+        def finish(message):
+            self.bulk_loop_in_progress = False
+            self.ignore_loops_button.setEnabled(not self.exit_requested)
+            self.table.setEnabled(True)
+            self.update_handling_history_actions()
+            self.subtitle.setText(message)
+
+        def failed(message):
+            finish("批量设置未完成：" + message)
+            self.refresh_records()
+
+        def applied(result):
+            finish(f"已将 {result.get('changed', 0)} 条循环异常设为无需处理")
+            self.handling_revision += 1
+            # Batch writes have independent versions. Refresh invalidates stale
+            # single-row undo steps without guessing their new versions.
+            self.refresh_records()
+
+        def preview(result):
+            if self.exit_requested:
+                finish("正在退出")
+                return
+            count = result.get("count", 0)
+            if not count:
+                finish("没有待处理的循环任务异常")
+                return
+            answer = QMessageBox.question(self, "批量设置循环异常", f"将全部 {count} 条待处理循环异常设为无需处理？\n\n范围包含未加载的历史和未达关注阈值的循环异常；跳过已解决、已忽略和回收站记录。\n记录保留，不停止或重试影刀任务。本次批量操作不进入单条撤销历史。", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                finish("已取消批量设置")
+                return
+            self.run_cli(["ignore-loops", "--expected", result["revision"]], applied, "批量设置循环异常", failed)
+
+        self.run_cli(["ignore-loops"], preview, "核对循环异常数量", failed)
+
+    def manual_sync(self):
+        if self.exit_requested or self.sync_in_progress or self.scan_in_progress:
+            return
+        self.sync_in_progress = True
+        self.sync_button.setEnabled(False)
+        self.sync_button.setText("同步中…")
         self.scan_button.setEnabled(False)
+        self.subtitle.setText("正在全量补查未处理的需关注异常…")
+
+        def complete(result):
+            self.sync_in_progress = False
+            self.sync_button.setEnabled(True)
+            self.sync_button.setText("同步")
+            self.scan_button.setEnabled(True)
+            stats = result.get("recoverySync", {})
+            self.last_sync_summary = f"同步：需补查 {stats.get('eligible', 0)} 条，已解决 {stats.get('resolved', 0)} 条，查询失败 {stats.get('queryFailed', 0)} 条"
+            self.sync_button.setToolTip(self.sync_button.toolTip().split("\n上次同步：")[0] + "\n上次同步：" + self.last_sync_summary)
+            self.refresh_records()
+
+        def failed(message):
+            self.sync_in_progress = False
+            self.sync_button.setEnabled(True)
+            self.sync_button.setText("同步")
+            self.scan_button.setEnabled(True)
+            self.subtitle.setText("同步失败，可再次点击同步重试：" + message)
+
+        self.run_cli(["sync"], complete, "全量同步", failed)
+
+    def manual_scan(self):
+        if self.exit_requested or self.scan_in_progress or self.sync_in_progress:
+            return
+        self.scan_button.setEnabled(False)
+        self.sync_button.setEnabled(False)
         self.scan_in_progress = True
         self.update_schedule_labels()
 
         def complete(result):
             self.scan_button.setEnabled(True)
+            self.sync_button.setEnabled(True)
             self.scan_in_progress = False
             self.last_scan_at = parse_local_time(result.get("updatedAt", "")) or datetime.now()
             self.update_schedule_labels()
@@ -983,6 +1507,7 @@ class MainWindow(QMainWindow):
         self.run_cli(["scan", "--force"], complete, "立即巡检", lambda message: self.scan_failed(message))
 
     def scan_failed(self, message: str):
+        self.sync_button.setEnabled(True)
         self.scan_button.setEnabled(True)
         self.scan_in_progress = False
         self.update_schedule_labels()
@@ -1009,17 +1534,163 @@ class MainWindow(QMainWindow):
             return
 
         def complete(result):
-            QMessageBox.information(self, "重试已提交", f"重试请求已受理，第 {result.get('attempt', 1)} 次。")
+            QMessageBox.information(self, "重试已提交", "手动重试请求已受理，运行结果由后续巡检或同步确认。")
 
         self.run_cli(["retry", "--job", row["job_uuid"]], complete, "手动重试")
 
+    def retry_row(self, job_uuid: str):
+        if self.select_job(job_uuid):
+            self.retry_selected()
+
     def set_handling_status(self, job_uuid: str, value: str):
-        self.select_job(job_uuid)
+        if self.bulk_loop_in_progress:
+            if job_uuid in self.row_by_id:
+                self._update_handling_row(self.row_by_id[job_uuid])
+            return
+        if job_uuid not in self.row_by_id or value not in ("pending", "resolved", "ignored"):
+            return
+        self.select_job(job_uuid, update_details=False)
+        self.handling_redo.clear()
+        self.handling_revision += 1
+        self.handling_updates.enqueue(job_uuid, value)
+        self._update_handling_row(self.row_by_id[job_uuid])
+        self.update_handling_history_actions()
+        self.subtitle.setText("处理状态等待保存…")
+        self._start_next_handling_update()
+
+    def _start_next_handling_update(self):
+        item = self.handling_updates.take_next()
+        if not item:
+            return
+        job_uuid, value = item
+        arguments = ["handle", "--job", job_uuid, "--value", value]
+        if self.handling_history_active:
+            direction, entry = self.handling_history_active
+            arguments += ["--expected", entry["after"] if direction == "undo" else entry["before"],
+                          "--expected-updated-at", entry["version"]]
         self.run_cli(
-            ["handle", "--job", job_uuid, "--value", value],
-            lambda _: self.refresh_records(job_uuid),
+            arguments,
+            lambda payload: self._finish_handling_update("", item, payload),
             "更新处理方式",
+            lambda message: self._finish_handling_update(message, item),
         )
+
+    def _finish_handling_update(self, error: str, expected=None, payload=None):
+        active = self.handling_updates.active
+        if expected is not None and expected != active:
+            return
+        row = None
+        if active:
+            job_uuid, value = active
+            row = self.row_by_id.get(job_uuid)
+            if row:
+                if not error:
+                    previous = (payload or {}).get("previousHandlingStatus", row["handling"])
+                    version = str((payload or {}).get("handlingUpdatedAt") or "")
+                    if self.handling_history_active:
+                        direction, entry = self.handling_history_active
+                        source, destination = (self.handling_undo, self.handling_redo) if direction == "undo" else (self.handling_redo, self.handling_undo)
+                        if source and source[-1] is entry:
+                            source.pop()
+                            destination.append(entry)
+                    elif previous != value:
+                        self.handling_undo.append({"job": job_uuid, "before": previous, "after": value, "version": version})
+                        self.handling_undo = self.handling_undo[-100:]
+                        self.handling_redo.clear()
+                    for stack in (self.handling_undo, self.handling_redo):
+                        for entry in reversed(stack):
+                            if entry["job"] == job_uuid:
+                                entry["version"] = version
+                                break
+                    row["handling"] = value
+                    row["resolved"] = value == "resolved"
+                    row["raw"]["handlingStatus"] = value
+                    row["raw"]["resolved"] = row["resolved"]
+                    row["raw"]["handlingUpdatedAt"] = version
+        self.handling_history_active = None
+        self.handling_updates.complete()
+        self.update_handling_history_actions()
+        if row:
+            self._update_handling_row(row)
+        if error and not self.exit_requested:
+            QMessageBox.warning(self, "更新处理方式失败", error)
+        if self.handling_updates.pending:
+            QTimer.singleShot(0, self._start_next_handling_update)
+            return
+        self.update_cards()
+        self.subtitle.setText("处理状态保存失败" if error else "处理状态已保存")
+        if 7 in self.column_filters:
+            current = self.selected_row()
+            self.restore_job_uuid = current["job_uuid"] if current else ""
+            self.restore_scroll_value = self.table.verticalScrollBar().value()
+            self.render_rows()
+        if self.refresh_requested:
+            job_uuid = self.refresh_requested_job_uuid
+            self.refresh_requested = False
+            self.refresh_requested_job_uuid = ""
+            self.refresh_records(job_uuid)
+
+    def update_handling_history_actions(self):
+        for action, stack, label, shortcut in ((self.undo_action, self.handling_undo, "撤销", "Ctrl+Z"),
+                                               (self.redo_action, self.handling_redo, "重做", "Ctrl+Y / Ctrl+Shift+Z")):
+            enabled = False
+            detail = "本次打开控制台后尚无可恢复的处理操作。"
+            if stack:
+                entry = stack[-1]
+                row = self.row_by_id.get(entry["job"])
+                expected = entry["after"] if action is self.undo_action else entry["before"]
+                enabled = bool(row and row["wrapped"] and row["handling"] == expected and str(row["raw"].get("handlingUpdatedAt") or "") == entry["version"])
+                detail = f"恢复记录 {entry['job']} 的上一处理方式；记录不在已加载列表或已被更新时不可操作。"
+            if self.handling_updates.has_work():
+                enabled = False
+                detail = "正在保存处理方式，保存完成后可操作。"
+            action.setEnabled(enabled and not self.exit_requested and not self.bulk_loop_in_progress)
+            action.setToolTip(f"{label}处理方式（{shortcut}）。{detail}仅修改本地处理方式，不撤销影刀任务或重试。")
+
+    def replay_handling(self, direction: str):
+        self.update_handling_history_actions()
+        action = self.undo_action if direction == "undo" else self.redo_action
+        if not action.isEnabled():
+            return
+        entry = (self.handling_undo if direction == "undo" else self.handling_redo)[-1]
+        self.handling_history_active = (direction, entry)
+        self.handling_revision += 1
+        self.select_job(entry["job"], update_details=False)
+        self.handling_updates.enqueue(entry["job"], entry["before"] if direction == "undo" else entry["after"])
+        self._update_handling_row(self.row_by_id[entry["job"]])
+        self.update_handling_history_actions()
+        self._start_next_handling_update()
+
+    def _update_handling_row(self, row: dict):
+        """Update the saved row without replacing controls, selection or details."""
+        index = self.visible_row_by_id.get(row["job_uuid"])
+        if index is None:
+            return
+        for column in range(7):
+            item = self.table.item(index, column)
+            if item is None:
+                continue
+            handled = row["handling"] in ("resolved", "ignored")
+            item.setForeground(QBrush(QColor("#94a3b8")) if handled else (
+                QBrush(QColor("#dc2626")) if column == 3 and row["status"] == "异常" else QBrush()
+            ))
+            item.setBackground(QBrush(QColor(
+                "#f1f5f9" if row["handling"] == "resolved" else "#fffbeb"
+            )) if handled else QBrush())
+        label = self._handling_label(row["handling"])
+        handling_item = self.table.item(index, 7)
+        if handling_item is not None:
+            handling_item.setText(label)
+            handling_item.setToolTip(label)
+        controls = self.table.cellWidget(index, 7)
+        if controls:
+            # Keep a newer click visible while its save is queued.
+            displayed = self.handling_updates.displayed_value(row["job_uuid"], row["handling"])
+            for name, value in (("ResolveAction", "resolved"), ("IgnoreAction", "ignored")):
+                button = controls.findChild(QPushButton, name)
+                if button is not None:
+                    button.setChecked(displayed == value)
+        return
 
     def cell_double_clicked(self, row_index: int, column: int):
         if column != 1:
@@ -1043,6 +1714,9 @@ class MainWindow(QMainWindow):
         retry = menu.addAction("手动重试")
         menu.addSeparator()
         recycle = menu.addAction("放入回收站")
+        analyze.setToolTip("将本条异常证据交给已保存模型的Codex会话分析，不执行任务；循环任务不调用AI。")
+        retry.setToolTip("确认风险后向影刀提交本条任务的立即重试。")
+        recycle.setToolTip("确认后从异常列表移入回收站并停止补查，可在回收站恢复。")
         chosen = menu.exec(self.table.viewport().mapToGlobal(point))
         if chosen == analyze:
             self.analyze_selected()
@@ -1091,7 +1765,10 @@ class MainWindow(QMainWindow):
             {
                 "start_time": self.start_time.text(),
                 "end_time": self.end_time.text(),
+                "codex_model": self.codex_model.currentText().strip(),
                 "frequency_minutes": self.frequency.value(),
+                "recovery_batch_size": self.recovery_batch.value(),
+                "loop_error_threshold": self.loop_threshold.value(),
                 "read_roster": self.roster.isChecked(),
                 "ai_auto_retry": self.auto_retry.isChecked(),
                 "max_auto_retries": self.max_retries.value(),
@@ -1108,6 +1785,7 @@ class MainWindow(QMainWindow):
 
         def complete(settings):
             self.settings = settings
+            self.codex_session_hint.setText("专用 exec 会话 · 当前模型：" + settings.get("codex_model", self.codex_model.currentText()))
             self.reset_next_due()
             self.update_side_status()
             QMessageBox.information(self, "设置", "设置已保存，新计划立即生效。")
@@ -1163,14 +1841,20 @@ class MainWindow(QMainWindow):
         self.run_cli(["settings-save", payload], complete, "更新巡检状态")
 
     def on_schedule_tick(self):
+        if self.exit_requested or self.sync_in_progress:
+            return
         self.update_schedule_labels()
-        if self.busy_count or self.settings.get("paused") or not self.next_due or datetime.now() < self.next_due:
+        if not should_start_scheduled_scan(datetime.now(), self.settings, self.next_due, self.scan_in_progress):
             return
         self.scan_in_progress = True
+        self.sync_button.setEnabled(False)
+        self.scan_button.setEnabled(False)
         self.update_schedule_labels()
 
         def complete(result):
             self.scan_in_progress = False
+            self.sync_button.setEnabled(True)
+            self.scan_button.setEnabled(True)
             if not result.get("skipped"):
                 self.last_scan_at = parse_local_time(result.get("updatedAt", "")) or datetime.now()
             notifications = result.get("notifications") or []
@@ -1182,7 +1866,9 @@ class MainWindow(QMainWindow):
         self.run_cli(["scan"], complete, "后台巡检", lambda message: self.background_scan_error(message))
 
     def background_scan_error(self, message: str):
+        self.sync_button.setEnabled(True)
         self.scan_in_progress = False
+        self.scan_button.setEnabled(True)
         self.subtitle.setText("巡检失败：" + message)
         self.reset_next_due()
 
@@ -1192,19 +1878,39 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def exit_application(self):
+        if self.exit_requested:
+            return
         self.exit_requested = True
-        self.tray.hide()
-        self.hide()
-        if self.workers:
-            self.side_status.setText("● 正在结束后台读取…")
-            self.exit_timer.start()
-        else:
-            QApplication.quit()
+        self.details_timer.stop()
+        self.update_handling_history_actions()
+        self.exit_deadline = time.monotonic() + 5
+        self.scheduler.stop()
+        self.refresh_requested = False
+        self.refresh_requested_job_uuid = ""
+        self.pause_button.setEnabled(False)
+        self.exit_button.setEnabled(False)
+        self.side_status.setText("● 正在退出巡检…")
+        for _, worker, _ in tuple(self.workers):
+            local_writes = {"handle", "handle-before", "ignore-loops", "resolve", "settings-save", "recycle", "restore"}
+            worker.request_stop(max(0, self.exit_deadline - time.monotonic())
+                                if worker.arguments[0] in local_writes else 0)
+        self.exit_timer.start()
+        self._finish_exit_when_idle()
 
     def _finish_exit_when_idle(self):
-        if self.workers:
+        if not self.exit_requested:
+            return
+        if self.workers or self.handling_updates.has_work():
+            if time.monotonic() < self.exit_deadline:
+                return
+            # A stuck callback/queue must never leave an invisible locked instance.
+            self.exit_timer.stop()
+            if self.force_exit_callback:
+                self.force_exit_callback()
             return
         self.exit_timer.stop()
+        self.tray.hide()
+        self.hide()
         QApplication.quit()
 
     def closeEvent(self, event):
@@ -1222,21 +1928,74 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.hide)
 
 
+def install_gui_exception_handler(window):
+    previous = sys.excepthook
+    showing = False
+
+    def report(error_type, error, tb):
+        nonlocal showing
+        reference = record_diagnostic("gui:callback", error.with_traceback(tb))
+        if window.exit_requested or showing:
+            return
+        showing = True
+        try:
+            message = "界面操作出现异常，请刷新核对处理状态。"
+            if reference:
+                message += "\n诊断编号：" + reference
+            window.subtitle.setText(message.replace("\n", " · "))
+            QMessageBox.warning(window, "界面操作异常", message)
+        finally:
+            showing = False
+
+    sys.excepthook = report
+    return previous
+
+
 def main() -> int:
-    if not (ROOT / ".env").exists():
-        initializer = ROOT / "app" / "初始化配置.ps1"
-        if initializer.exists():
-            subprocess.run(
-                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(initializer), "-ProjectDir", str(ROOT)],
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
     app = QApplication(sys.argv)
     app.setApplicationName("RPA Sentinel")
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(APP_STYLE)
-    window = MainWindow(start_hidden="--start-hidden" in sys.argv)
-    window.show()
-    return app.exec()
+    instance_lock = QLockFile(str(DATA_DIR / "qt_console.lock"))
+    instance_lock.setStaleLockTime(0)
+    if not instance_lock.tryLock(100):
+        QMessageBox.information(None, "RPA Sentinel", "巡检控制台已在后台运行，请从系统托盘打开。")
+        return 0
+    application_tree = None
+    previous_exception_handler = sys.excepthook
+
+    def finish_process(exit_code=0):
+        # Release the instance lock before ending the complete owned process tree.
+        instance_lock.unlock()
+        if application_tree:
+            try:
+                application_tree.terminate(exit_code)
+            finally:
+                os._exit(exit_code)
+
+    exit_code = 1
+    try:
+        if os.name == "nt":
+            # Own the GUI and ALL descendants, including initialization PowerShell.
+            application_tree = WindowsProcessTree()
+        if not (ROOT / ".env").exists():
+            initializer = ROOT / "app" / "初始化配置.ps1"
+            if initializer.exists():
+                subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(initializer), "-ProjectDir", str(ROOT)],
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+        window = MainWindow(start_hidden="--start-hidden" in sys.argv)
+        install_gui_exception_handler(window)
+        window.force_exit_callback = finish_process
+        window.show()
+        exit_code = app.exec()
+    finally:
+        sys.excepthook = previous_exception_handler
+        instance_lock.unlock()
+        if application_tree:
+            finish_process(exit_code)
+    return exit_code
 
 
 if __name__ == "__main__":

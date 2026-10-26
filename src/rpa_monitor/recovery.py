@@ -1,15 +1,13 @@
 from __future__ import annotations
 
 from datetime import datetime
-import time
+from .config import recovery_batch_size
 
 SUCCESS_STATUSES = {"finish", "finished", "success", "completed"}
-QUERY_LIMIT = 10
-QUERY_BUDGET_SECONDS = 60
 
 
 def is_pending(record: dict) -> bool:
-    return not record.get("resolved") and record.get("handlingStatus", "pending") == "pending"
+    return bool(record.get("needsAttention")) and not record.get("resolved") and record.get("handlingStatus") in (None, "", "pending")
 
 
 def handling_version(record: dict) -> tuple:
@@ -35,25 +33,45 @@ def retry_target(job_uuid: str, chains: dict) -> tuple[str, str]:
     return job_uuid, "same_job"
 
 
-def reconcile_pending(anomalies: list[dict], incoming: list[dict], chains: dict, client) -> tuple[list[dict], dict]:
+def _occurrence_key(record: dict) -> tuple:
+    raw = record.get("job", {}).get("triggerTime") or record.get("firstSeenAt") or ""
+    try:
+        timestamp = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError, OverflowError):
+        timestamp = float("-inf")
+    return timestamp, str(record.get("job", {}).get("jobUuid") or "")
+
+
+def recovery_batch(anomalies: list[dict], queue: dict, full: bool = False, batch_size: int = 50) -> tuple[list[dict], int]:
+    """Freeze each newest-first cycle so new anomalies cannot starve older ones."""
+    limit = recovery_batch_size(batch_size)
+    pending = sorted((r for r in anomalies if is_pending(r) and r.get("job", {}).get("jobUuid")), key=_occurrence_key, reverse=True)
+    if full or len(pending) <= limit:
+        queue["remaining"] = []
+        return pending, len(pending)
+    by_id = {str(r["job"]["jobUuid"]): r for r in pending}
+    remaining = list(dict.fromkeys(uid for uid in queue.get("remaining", []) if uid in by_id))
+    if not remaining:
+        remaining = [str(r["job"]["jobUuid"]) for r in pending]
+    selected, queue["remaining"] = remaining[:limit], remaining[limit:]
+    return [by_id[uid] for uid in selected], len(pending)
+
+
+def reconcile_pending(anomalies: list[dict], incoming: list[dict], chains: dict, client,
+                      queue: dict | None = None, full: bool = False, source: str = "scan", batch_size: int = 50) -> tuple[list[dict], dict]:
     """Only fresh API observations may resolve an exact job or a known retry chain."""
+    queue = queue if queue is not None else {}
+    pending, total = recovery_batch(anomalies, queue, full, batch_size)
     fresh = {str(job.get("jobUuid")): job for job in incoming if job.get("jobUuid") and job.get("status")}
     observations = []
-    stats = {"queried": 0, "queryFailed": 0, "resolved": 0, "deferred": 0}
-    started = time.monotonic()
-    pending = sorted((r for r in anomalies if is_pending(r)), key=lambda r: (r.get("lastRecoveryCheckAt", ""), str(r.get("job", {}).get("jobUuid", ""))))
+    stats = {"eligible": total, "checked": 0, "queried": 0, "queryFailed": 0, "resolved": 0, "deferred": total - len(pending)}
     for record in pending:
-        original_id = str(record.get("job", {}).get("jobUuid") or "")
-        if not original_id:
-            continue
+        original_id = str(record["job"]["jobUuid"])
         target, association = retry_target(original_id, chains)
         if not target:
             record["recoveryCheckState"] = association
             continue
         if target not in fresh:
-            if stats["queried"] >= QUERY_LIMIT or time.monotonic() - started >= QUERY_BUDGET_SECONDS:
-                stats["deferred"] += 1
-                continue
             stats["queried"] += 1
             record["lastRecoveryCheckAt"] = datetime.now().astimezone().isoformat()
             try:
@@ -66,6 +84,7 @@ def reconcile_pending(anomalies: list[dict], incoming: list[dict], chains: dict,
                 record["recoveryCheckState"] = "query_failed"
                 stats["queryFailed"] += 1
                 continue
+        stats["checked"] += 1
         job = fresh[target]
         checked_at = datetime.now().astimezone().isoformat()
         record["lastRecoveryCheckAt"] = checked_at
@@ -75,7 +94,7 @@ def reconcile_pending(anomalies: list[dict], incoming: list[dict], chains: dict,
         if str(job.get("status", "")).lower() in SUCCESS_STATUSES:
             record.update({"handlingStatus": "resolved", "resolved": True,
                            "handlingUpdatedAt": checked_at,
-                           "resolution": {"source": "scan", "reason": "巡检确认重试成功",
+                           "resolution": {"source": source, "reason": "手动同步确认重试成功" if source == "manual_sync" else "巡检确认重试成功",
                                           "association": association, "originalJobUuid": original_id,
                                           "successJobUuid": target, "completedAt": job.get("endTime", ""),
                                           "confirmedAt": checked_at}})
