@@ -1,0 +1,323 @@
+.st-root {
+  font-variant-numeric: tabular-nums;
+}
+.st-root > .heading {
+  flex-wrap: wrap;
+  gap: 14px;
+}
+.st-root .st-tools {
+  position: relative;
+}
+.st-tools input {
+  max-width: 155px;
+}
+.st-tools .st-pop input {
+  max-width: none;
+}
+.st-tabs {
+  display: flex;
+  padding: 3px;
+  background: var(--soft);
+  border-radius: 9px;
+  flex-shrink: 0;
+}
+.st-tabs button {
+  padding: 6px 11px;
+  font-size: 13px;
+  line-height: 18px;
+  border-radius: 7px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.st-tabs button:hover,
+.st-tabs button[aria-pressed='true'] {
+  background: var(--card);
+  color: var(--blue);
+  box-shadow: 0 1px 4px #0f204516;
+  font-weight: 600;
+}
+.st-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+}
+.st-root .st-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: min(340px, 82vw);
+  padding: 16px;
+  box-shadow: 0 12px 35px #152b521c;
+  z-index: 41;
+}
+.st-pop label {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  padding: 9px 2px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.st-pop label:hover,
+.st-rank button:hover,
+.st-kpis button:hover {
+  background: var(--soft);
+}
+.st-list {
+  max-height: 36vh;
+  overflow: auto;
+  margin: 9px 0;
+}
+.st-pop input[type='checkbox'] {
+  flex-shrink: 0;
+}
+.st-pop .btn.primary {
+  float: right;
+}
+.st-flex {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.st-flex input {
+  flex: auto;
+  min-width: 0;
+}
+.st-root .st-kpis {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  margin: 18px 0;
+  overflow: hidden;
+}
+.st-kpis button {
+  text-align: left;
+  color: var(--muted);
+  padding: 18px 22px;
+  font-size: 13px;
+}
+.st-kpis button + button {
+  border-left: 1px solid var(--line);
+}
+.st-kpis strong {
+  display: block;
+  color: var(--text);
+  font-size: 25px;
+  font-weight: 650;
+  line-height: 1.3;
+  margin-top: 6px;
+}
+.st-kpis button:first-child strong {
+  color: var(--blue);
+}
+.st-kpis button:nth-child(2) strong {
+  color: var(--red);
+}
+.st-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.27fr) minmax(370px, 1fr);
+  gap: 18px;
+  margin-bottom: 18px;
+}
+.st-root .st-panel {
+  padding: 18px 22px;
+  min-width: 0;
+}
+.st-panel .st-flex input {
+  max-width: 145px;
+}
+.st-rank {
+  margin: 12px -4px 0;
+  max-height: 317px;
+  overflow: auto;
+}
+.st-rank button {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 22px minmax(90px, 1.6fr) minmax(36px, 1fr) 55px 14px;
+  gap: 10px;
+  align-items: center;
+  text-align: left;
+  padding: 12px 5px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--text);
+}
+.st-rank span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.st-rank b,
+.st-rank i {
+  display: block;
+  height: 9px;
+  border-radius: 4px;
+  background: var(--soft);
+}
+.st-rank i {
+  background: linear-gradient(90deg, #fa8172, #f35d60);
+}
+.st-rank strong {
+  text-align: right;
+  font-weight: 600;
+}
+.st-panel small,
+.st-rank svg,
+.st-panel p,
+.st-modal p,
+.st-sub {
+  color: var(--muted);
+  font-size: 12px;
+}
+.st-panel p {
+  padding: 50px 0;
+  text-align: center;
+}
+.st-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 5px;
+  margin: 16px 0 12px;
+  text-align: center;
+}
+.st-grid small {
+  margin-bottom: 3px;
+}
+.st-grid button {
+  height: 43px;
+  font-size: 11px;
+  border-radius: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  align-items: center;
+  justify-content: center;
+  color: var(--text);
+}
+.st-grid button b {
+  font-weight: 600;
+  font-size: 13px;
+}
+.st-grid button:disabled {
+  color: var(--muted);
+  opacity: 0.72;
+}
+.st-grid button:enabled:hover {
+  outline: 2px solid var(--blue);
+}
+.st-plot {
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1fr);
+  margin-top: 20px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.st-plot > div,
+.st-plot > div > div {
+  position: relative;
+}
+.st-plot > div + div {
+  overflow-x: auto;
+}
+.st-plot span,
+.st-plot strong {
+  position: absolute;
+  left: 0;
+  line-height: 15px;
+}
+.st-plot span {
+  transform: translateY(-50%);
+}
+.st-plot button {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  height: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  color: inherit;
+  white-space: nowrap;
+  padding-bottom: 9px;
+  font-size: 12px;
+}
+.st-plot button:hover {
+  background: color-mix(in srgb, var(--blue) 5%, transparent);
+}
+.st-plot strong {
+  width: 100%;
+  text-align: center;
+  color: var(--blue);
+  font-weight: 600;
+}
+.st-modal {
+  width: min(840px, 94vw);
+  max-height: 85vh;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--card);
+  color: var(--text);
+  padding: 22px;
+  margin: auto;
+  box-shadow: 0 26px 70px #0d193133;
+}
+.st-modal::backdrop {
+  background: #09132a66;
+}
+.st-modal p {
+  padding: 10px 0 15px;
+}
+.st-body {
+  max-height: 60vh;
+  overflow: auto;
+}
+.st-body > div {
+  display: grid;
+  grid-template-columns: 135px 1fr 80px 80px 44px;
+  gap: 10px;
+  font-size: 13px;
+  min-width: 580px;
+  align-items: center;
+  border-top: 1px solid var(--line);
+  padding: 13px 0;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 1100px) {
+  .st-split {
+    grid-template-columns: 1fr;
+  }
+  .st-kpis button {
+    padding: 14px;
+  }
+  .st-root .st-panel {
+    padding: 16px;
+  }
+}
+@media (max-width: 760px) {
+  .st-root .st-kpis {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .st-rank button {
+    grid-template-columns: 16px minmax(66px, 2fr) minmax(16px, 1fr) 48px 10px;
+    gap: 5px;
+  }
+  .st-root .st-pop {
+    left: 0;
+    right: auto;
+  }
+  .st-kpis strong {
+    font-size: 21px;
+  }
+}
+
+.st-task {
+  text-align: left;
+  font-size: 13px;
+  color: var(--blue);
+  overflow-wrap: anywhere;
+}
+.st-task:hover {
+  text-decoration: underline;
+}
