@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>哨兵计划查看 · 连接管理</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; color:#18344a; font:14px/1.6 "Microsoft YaHei UI",sans-serif; background:#f3f6fa; }
+main { width:360px; padding:20px; margin:auto }
+header { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px }
+strong { font-size:19px }
+small { font-size:12px; color:#566d80 }
+section { padding:14px; background:white; border:1px solid #dde6ed; border-radius:14px; margin:12px 0 }
+label,button { display:block; cursor:pointer; font:inherit; padding:7px 0 }
+input { accent-color:#087963; margin-right:9px; width:16px; height:16px; vertical-align:middle }
+#state { color:#075d52; font-weight:600; overflow-wrap:anywhere }
+button { border-radius:9px; color:white; background:#096c61; width:100%; border:0; margin-top:10px }
+button:hover { background:#03534a }
+#manual { background:transparent; color:#1e4962; border:1px solid #c4d4e1 }
+button:disabled { opacity:.55; cursor:wait }
+</style>
+<main>
+<header><strong>影刀连接管理</strong><small id="version"></small></header>
+<section aria-live="polite"><div id="state">读取连接状态…</div><small id="time"></small>
+<button id="test" title="只读检查一条计划，不写入影刀，不传递业务数据给桌面">测试连接</button></section>
+<section>
+<label title="哨兵读取计划或历史时自动接入，关闭后不再响应自动请求"><input type="checkbox" id="automatic">自动连接与断线恢复</label>
+<label title="仅在影刀官方登录表单已自动填充时尝试点击登录，遇验证暂停"><input type="checkbox" id="login">用浏览器自动填充恢复登录</label>
+<small>密码由浏览器管理。遇到验证码、二次验证或需要选择账号时，请在影刀页面完成验证。</small>
+</section>
+<small>自动连接仅供计划与历史读取。看板同步、写入和撤回需单独手动授权。</small>
+<button id="manual" title="请先在哨兵发起手动连接，然后在影刀控制台页操作。授权仅驻留本机内存">手动授权给哨兵</button>
+</main>
+<script src="popup.js"></script>
+</html>

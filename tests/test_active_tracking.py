@@ -44,12 +44,13 @@ class ActiveTrackingTests(unittest.TestCase):
 
     def test_scan_uses_configured_loop_threshold(self):
         rows = [job(str(i), "error") for i in range(3)]
+        task = "每日0-8点-2h/次_示例_测试组_申请确认"
         for i, row in enumerate(rows):
-            row["taskName"] = "10min_demo"
+            row["taskName"] = task
             row["triggerTime"] = f"2026-10-18 08:{i}0:00"
         storage.write_json("run_records.json", rows)
         self.client.query_job.side_effect = lambda uid: {"jobUuid": uid, "status": "error"}
-        with patch.object(monitor, "load_settings", return_value={"loop_error_threshold": 3}):
+        with patch.object(monitor, "load_settings", return_value={"loop_error_threshold": 3, "loop_task_names": [task]}):
             self.scan()
         attention = [r for r in storage.read_ndjson("anomalies.ndjson") if r.get("needsAttention")]
         self.assertEqual([r["job"]["jobUuid"] for r in attention], ["2"])
@@ -268,7 +269,8 @@ class ActiveTrackingTests(unittest.TestCase):
         self.assertEqual([r["job"]["jobUuid"] for r in attention], ["4"])
         self.assertEqual(attention[0]["job"]["consecutiveErrorCount"], 5)
         self.assertEqual(result["activeTracking"]["terminal"], 1)
-        self.client.query_job.assert_called_once_with("4")
+        self.assertEqual([call.args[0] for call in self.client.query_job.call_args_list].count("4"), 1)
+        self.assertEqual(result["terminalSync"]["queried"], 4)
         ai.assert_not_called()
         self.client.retry_job.assert_not_called()
 

@@ -2,7 +2,8 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
+from urllib.error import HTTPError, URLError
 
 from rpa_monitor import retry, storage, yingdao
 
@@ -45,6 +46,7 @@ class RetryResponseTests(unittest.TestCase):
         client = yingdao.YingdaoClient.__new__(yingdao.YingdaoClient)
         client.base = "https://example.invalid"
         client._token = "test-only"
+        client._refresh_at = float("inf")
         return client
 
     def response(self, payload, http=200):
@@ -100,3 +102,53 @@ class RetryResponseTests(unittest.TestCase):
                     self.client().query_job("original")
                 with self.assertRaisesRegex(RuntimeError, "data"):
                     self.client().list_jobs("2026-10-20 00:00:00", "2026-10-20 01:00:00")
+
+    def test_list_recovers_transient_error_and_limit_at_current_cursor(self):
+        page = self.response({"success": True, "code": 200, "data": {
+            "dataList": [{"jobUuid": "a", "status": "finish"}], "hasData": True, "nextId": "cursor"}})
+        last = self.response({"success": True, "code": 200, "data": {
+            "dataList": [{"jobUuid": "b", "status": "finish"}], "hasData": False}})
+        outage = HTTPError("https://example.invalid", 503, "private", {"Retry-After": "8"}, None)
+        blocked = self.response({"success": False, "code": 429})
+        wait, budget = Mock(), Mock()
+        with patch.object(yingdao, "urlopen", side_effect=[page, outage, blocked, last]) as send:
+            rows = self.client().list_jobs("start", "end", before_request=budget, rate_wait=wait)
+        self.assertEqual([row["jobUuid"] for row in rows], ["a", "b"])
+        self.assertEqual([json.loads(c.args[0].data)["cursorId"] for c in send.call_args_list],
+                         ["", "cursor", "cursor", "cursor"])
+        self.assertEqual(wait.call_args_list, [call("8", 0, transient=True), call(None, 1)])
+        self.assertEqual(budget.call_count, 4)
+
+    def test_timeout_retry_budget_is_shared_and_never_repeats_mutation(self):
+        wait = Mock()
+        with patch.object(yingdao, "urlopen", side_effect=URLError(TimeoutError("private"))) as send:
+            with self.assertRaisesRegex(yingdao.OpenAPIError, "暂时不可用") as error:
+                self.client().list_jobs("start", "end", rate_wait=wait)
+            self.assertNotIn("private", str(error.exception))
+            self.assertEqual(send.call_count, 3)
+            self.assertEqual(wait.call_count, 2)
+            send.reset_mock()
+            with self.assertRaises(yingdao.OpenAPIError):
+                self.client().retry_job("original")
+            send.assert_called_once()
+
+    def test_read_rejects_invalid_envelopes_and_omits_server_text(self):
+        for payload in ({"success": True, "data": {}}, {"success": "false", "code": 200, "data": {}},
+                        {"success": False, "code": 40301, "message": "private"},
+                        {"success": False, "code": "private", "msg": "private"}):
+            with self.subTest(payload=payload), patch.object(yingdao, "urlopen", return_value=self.response(payload)) as send:
+                with self.assertRaises(yingdao.OpenAPIError) as error:
+                    self.client().list_jobs("start", "end", rate_wait=Mock())
+                self.assertNotIn("private", str(error.exception))
+                if payload.get("code") == 40301:
+                    self.assertIn("40301", str(error.exception))
+                send.assert_called_once()
+
+    def test_failure_issuing_token_does_not_refresh_again(self):
+        client = self.client()
+        client._token, client.key_id, client.key_secret = "", "test-id", "test-secret"
+        rejected = self.response({"success": False, "code": 401, "message": "private"})
+        with patch.object(yingdao, "urlopen", return_value=rejected) as send:
+            with self.assertRaisesRegex(yingdao.OpenAPIError, "鉴权失败.*401"):
+                client.list_jobs("start", "end", rate_wait=Mock())
+            send.assert_called_once()

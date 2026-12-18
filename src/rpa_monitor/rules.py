@@ -8,7 +8,9 @@ LOOP_PREFIXES = ("10min_", "20min_")
 HANDLING_STATUSES = ("pending", "resolved", "ignored")
 
 
-def is_loop_task(name: str) -> bool: return str(name or "").startswith(LOOP_PREFIXES)
+def is_loop_task(name: str, loop_task_names=()) -> bool:
+    name = str(name or "").strip()
+    return name.startswith(LOOP_PREFIXES) or name in loop_task_names
 
 
 def task_name(job: dict) -> str:
@@ -70,7 +72,7 @@ def apply_handling_status_before(rows: list[dict], before: date, value: str) -> 
     return matched, changed
 
 
-def annotate_attention(rows: list[dict], threshold=5) -> list[dict]:
+def annotate_attention(rows: list[dict], threshold=5, loop_task_names=()) -> list[dict]:
     """按 taskName + robotUuid 计算连续异常；达到配置阈值才需关注。"""
     threshold = loop_error_threshold(threshold)
     counters: dict[str, int] = defaultdict(int)
@@ -87,7 +89,7 @@ def annotate_attention(rows: list[dict], threshold=5) -> list[dict]:
         key = name + "|" + str(row.get("robotUuid", ""))
         error = str(row.get("status", "")).lower() == "error"
         counters[key] = counters[key] + 1 if error else 0
-        loop = is_loop_task(name)
+        loop = is_loop_task(name, loop_task_names)
         unexecuted = bool(not loop and len(applications[occurrence(row)]) > 1
                           and str(row.get("status", "")).lower() in ("cancel", "cancelled", "canceled")
                           and not row.get("startTime") and not row.get("endTime"))
@@ -107,7 +109,7 @@ def retry_guards(job: dict, settings: dict, all_rows: list[dict], analysis: dict
     reasons: list[str] = []
     name = task_name(job); job_uuid = str(job.get("jobUuid", ""))
     if job.get("executionIssue") == "subtask_not_executed": reasons.append("子任务未执行需人工核对，禁止自动重试")
-    if is_loop_task(name): reasons.append("循环任务禁止自动重试")
+    if is_loop_task(name, settings.get("loop_task_names", ())): reasons.append("循环任务禁止自动重试")
     if name in settings.get("retry_blacklist", []): reasons.append("任务位于自动重试黑名单")
     if retry_count >= int(settings.get("max_auto_retries", 2)): reasons.append("已达到最大自动重试次数")
     if settings.get("block_if_same_task_running", True) and any(task_name(x) == name and str(x.get("status", "")).lower() == "running" and str(x.get("jobUuid")) != job_uuid for x in all_rows): reasons.append("同名任务正在运行")

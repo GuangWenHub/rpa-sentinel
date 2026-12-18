@@ -1,4 +1,5 @@
 import copy
+import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -6,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from rpa_monitor import monitor, storage
-from rpa_monitor.yingdao import YingdaoClient
+from rpa_monitor.yingdao import OpenAPIError, YingdaoClient
 
 NOW = datetime(2026, 10, 10, 13, 0, tzinfo=timezone(timedelta(hours=8)))
 
@@ -33,6 +34,38 @@ def client_with_pages(pages):
 
 
 class PaginationTests(unittest.TestCase):
+    def test_expired_or_limited_openapi_page_retries_the_same_cursor(self):
+        client = client_with_pages([page([job(1)], True, "p1"), OpenAPIError(401),
+                                    OpenAPIError(429, retry_after="15"), page([job(2)])])
+        client._token = "test-only"
+        wait = Mock()
+        rows = client.list_jobs("begin", "end", rate_wait=wait)
+        self.assertEqual([row["jobUuid"] for row in rows], ["1", "2"])
+        self.assertEqual([call.args[1]["cursorId"] for call in client._post.call_args_list], ["", "p1", "p1", "p1"])
+        self.assertEqual(client._token, "")
+        wait.assert_called_once_with("15", 0)
+
+    def test_openapi_refreshes_before_reported_expiry(self):
+        client = YingdaoClient.__new__(YingdaoClient)
+        client.base, client.key_id, client.key_secret = "https://example.invalid", "test-id", "test+only"
+        client._token, client._refresh_at = "", 0
+        clock = Mock(return_value=100)
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.getcode.return_value = 200
+        response.read.side_effect = [json.dumps({"success": True, "code": 200, "data": {
+            "accessToken": token, "expiresIn": 120}}).encode() for token in ("first", "second")]
+        with patch("rpa_monitor.yingdao.monotonic", clock), \
+             patch("rpa_monitor.yingdao.urlopen", return_value=response) as send:
+            self.assertEqual(client.token(), "first")
+            clock.return_value = 207
+            self.assertEqual(client.token(), "first")
+            clock.return_value = 208
+            self.assertEqual(client.token(), "second")
+            self.assertEqual(send.call_count, 2)
+            self.assertIn(b"test%2Bonly", send.call_args.args[0].data)
+
     def test_more_than_fifty_rows_are_read_and_overlapping_ids_deduplicated(self):
         client = client_with_pages([page([job(i) for i in range(100)], True, "p1"),
                                     page([job(i) for i in range(95, 120)], False, "p2")])

@@ -6,15 +6,16 @@ import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from .config import AUTOMATION_DIR, ENV_FILE, PROJECT_DIR, env
+from .config import AUTOMATION_DIR, ENV_FILE, PROJECT_DIR, env, load_settings
 from .storage import anomaly_transaction, _atomic_write_text
 from .rules import is_loop_task, normalize_job, task_name
+from .ai_backend import AIUnavailable, complete_structured
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SCHEMA = AUTOMATION_DIR / "config" / "ai_analysis.schema.json"
 
 
-class CodexUnavailable(RuntimeError): pass
+class CodexUnavailable(AIUnavailable): pass
 
 
 def _failure_message(output: str) -> str:
@@ -94,12 +95,8 @@ def initialize_analysis_session() -> dict:
 
 def analyze(job: dict, screenshot_path: str = "") -> dict:
     normalize_job(job)
-    if job.get("isLoopTask") or is_loop_task(task_name(job)):
-        raise ValueError("循环任务按规则不调用 Codex")
-    session_id = env("CODEX_SESSION_ID")
-    if not session_id: raise CodexUnavailable(".env 缺少 CODEX_SESSION_ID")
-    codex = env("CODEX_CLI_PATH", "codex")
-    model = env("CODEX_MODEL", "gpt-5.6-luna")
+    if is_loop_task(task_name(job), load_settings()["loop_task_names"]):
+        raise ValueError("循环任务按规则不调用 AI")
     evidence = {
         "jobUuid": job.get("jobUuid"), "taskName": task_name(job),
         "taskType": job.get("taskTypeCn"), "isAdvancedTask": job.get("isAdvancedTask"),
@@ -118,19 +115,43 @@ def analyze(job: dict, screenshot_path: str = "") -> dict:
         "allow_retry只表示建议，不代表已经重试。仅按指定JSON Schema返回，不要附加Markdown。"
         "异常证据：" + json.dumps(evidence, ensure_ascii=False)
     )
+    analysis, model = complete_structured(prompt, SCHEMA, screenshot_path)
+    required = {"summary", "likely_causes", "suggestions", "evidence_sufficient", "allow_retry", "retry_reason", "risk"}
+    if not isinstance(analysis, dict) or not required.issubset(analysis):
+        raise AIUnavailable("AI 结果缺少必要分析字段")
+    analysis["analyzed_at"] = datetime.now().astimezone().isoformat()
+    analysis["model"] = model
+    return analysis
+
+
+def run_structured(prompt, schema_path, screenshot_path="", *, tools_disabled=False):
+    session_id = env("CODEX_SESSION_ID")
+    if not session_id and not tools_disabled: raise CodexUnavailable(".env 缺少 CODEX_SESSION_ID")
+    codex = env("CODEX_CLI_PATH", "codex")
+    model = env("CODEX_MODEL", "gpt-5.6-luna")
     with tempfile.TemporaryDirectory(prefix="rpa_codex_") as temp_dir:
         output = Path(temp_dir) / "analysis.json"
-        command = [
-            codex, "exec", "resume", "-m", model,
+        command = [codex, "exec"]
+        if tools_disabled:
+            command += ["--ephemeral", "--ignore-user-config", "--ignore-rules",
+                        "--disable", "shell_tool", "--disable", "unified_exec",
+                        "--disable", "plugins", "--disable", "hooks",
+                        "--disable", "apps", "--disable", "multi_agent",
+                        "--disable", "image_generation", "--disable", "view_image",
+                        "-c", 'web_search="disabled"', "-c", 'approval_policy="never"']
+        else:
+            command.append("resume")
+        command += [
+            "-m", model,
             "-c", 'sandbox_mode="read-only"', "--skip-git-repo-check",
-            "--output-schema", str(SCHEMA), "-o", str(output),
+            "--output-schema", str(schema_path), "-o", str(output),
         ]
         if screenshot_path and Path(screenshot_path).exists():
             command += ["-i", screenshot_path]
-        command += [session_id, "-"]
+        command += ["-"] if tools_disabled else [session_id, "-"]
         try:
             result = subprocess.run(
-                command, cwd=str(PROJECT_DIR), input=prompt, capture_output=True, text=True,
+                command, cwd=temp_dir if tools_disabled else str(PROJECT_DIR), input=prompt, capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=300, creationflags=NO_WINDOW,
             )
         except FileNotFoundError as exc:
@@ -144,12 +165,7 @@ def analyze(job: dict, screenshot_path: str = "") -> dict:
             analysis = json.loads(output.read_text(encoding="utf-8-sig"))
         except Exception as exc:
             raise CodexUnavailable("Codex结果不是有效JSON") from exc
-    required = {"summary", "likely_causes", "suggestions", "evidence_sufficient", "allow_retry", "retry_reason", "risk"}
-    if not required.issubset(analysis):
-        raise CodexUnavailable("Codex结果缺少必要分析字段")
-    analysis["analyzed_at"] = datetime.now().astimezone().isoformat()
-    analysis["model"] = model
-    return analysis
+    return analysis, model
 
 
 def next_attempt_time() -> str: return (datetime.now().astimezone() + timedelta(minutes=30)).isoformat()

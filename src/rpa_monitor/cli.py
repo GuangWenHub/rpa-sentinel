@@ -6,10 +6,14 @@ import sys
 from datetime import date
 
 from .codex_ai import analyze, initialize_analysis_session
+from .ai_backend import AIUnavailable, test_connection
 from .config import load_settings, save_settings
 from .monitor import run_scan, sync_pending
+from .plan_timeout import ConsoleSession
 from .loop_handling import ignore_loop_anomalies
 from .retry import manual_retry
+from . import statistics
+from .terminal_sync import sync_terminal_states
 from .record_pages import weekly_page
 from .rules import apply_handling_status, apply_handling_status_before, filter_anomaly_view
 from .storage import anomaly_transaction, housekeeping, read_json, read_ndjson, restore, recycle, write_ndjson, record_diagnostic
@@ -34,11 +38,19 @@ def _main(argv=None) -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
     scan = sub.add_parser("scan"); scan.add_argument("--force", action="store_true"); scan.add_argument("--no-ai", action="store_true")
-    sub.add_parser("sync")
+    sync = sub.add_parser("sync")
+    sync.add_argument("--console-stdin", action="store_true")
+    terminal = sub.add_parser("terminal-sync"); terminal.add_argument("--start"); terminal.add_argument("--end")
     loops = sub.add_parser("ignore-loops"); loops.add_argument("--expected")
     sub.add_parser("settings-get")
     sub.add_parser("status")
+    stats = sub.add_parser("statistics"); stats.add_argument("--start", required=True); stats.add_argument("--end", required=True); stats.add_argument("--rpa", action="append", default=[])
+    sub.add_parser("statistics-rules")
+    stats_save = sub.add_parser("statistics-rules-save"); stats_save.add_argument("json")
+    stats_clear = sub.add_parser("statistics-cache-clear"); stats_clear.add_argument("--expected")
     save = sub.add_parser("settings-save"); save.add_argument("json")
+    sub.add_parser("settings-save-private")
+    sub.add_parser("ai-api-test")
     data = sub.add_parser("data"); data.add_argument("--view", choices=("attention", "errors", "all", "recycle"), default="attention")
     data.add_argument("--recent-days", type=int); data.add_argument("--before", default=""); data.add_argument("--since", default="")
     ai = sub.add_parser("analyze"); ai.add_argument("--job", required=True)
@@ -54,12 +66,37 @@ def _main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "scan": _print(run_scan(args.force, not args.no_ai))
-        elif args.command == "sync": _print(sync_pending())
+        elif args.command == "sync":
+            if args.console_stdin:
+                token = sys.stdin.read(4097)
+                if not 0 < len(token) <= 4096:
+                    raise ValueError("影刀控制台令牌格式无效")
+                console = ConsoleSession(token)
+                del token
+                try:
+                    _print(sync_pending(console=console))
+                finally:
+                    console.clear()
+            else:
+                _print(sync_pending())
+        elif args.command == "terminal-sync": _print(sync_terminal_states(start=args.start, end=args.end))
         elif args.command == "ignore-loops": _print(ignore_loop_anomalies(args.expected))
         elif args.command == "settings-get": _print(load_settings())
+        elif args.command == "statistics": _print(statistics.report(args.start, args.end, args.rpa))
+        elif args.command == "statistics-rules": _print(statistics.load_rules())
+        elif args.command == "statistics-rules-save": _print(statistics.save_rules(json.loads(args.json)))
+        elif args.command == "statistics-cache-clear": _print(statistics.clear_cache(args.expected))
         elif args.command == "status":
-            _print({"state": read_json("monitor_state.json", {}), "status": read_json("monitor_status.json", {})})
+            _print({"state": read_json("monitor_state.json", {}), "status": read_json("monitor_status.json", {}),
+                    "terminalSync": read_json("terminal_recheck.json", {}).get("summary", {})})
         elif args.command == "settings-save": save_settings(json.loads(args.json)); _print(load_settings())
+        elif args.command == "settings-save-private":
+            payload = json.load(sys.stdin)
+            save_settings(payload["settings"], api_key=payload["key"])
+            _print(load_settings())
+        elif args.command == "ai-api-test":
+            payload = json.load(sys.stdin)
+            _print(test_connection(payload["base"], payload["model"], payload["key"]))
         elif args.command == "data":
             housekeeping()
             if args.view == "all": rows = read_json("run_records.json", [])
@@ -103,7 +140,11 @@ def _main(argv=None) -> int:
         return 0
     except Exception as exc:
         reference = record_diagnostic("cli:" + args.command, exc)
-        message = str(exc) + (f"（诊断编号：{reference}）" if reference else "")
+        if args.command in {"settings-save-private", "ai-api-test"} and not isinstance(exc, AIUnavailable):
+            message = "无法完成 AI 设置操作，请检查输入或本地配置文件"
+        else:
+            message = str(exc)
+        message += f"（诊断编号：{reference}）" if reference else ""
         _print({"ok": False, "error": message}); return 1
 
 

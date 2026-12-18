@@ -28,15 +28,18 @@ class ModelConfigTests(unittest.TestCase):
             self.assertEqual(config.env("CODEX_MODEL"), "chosen-model")
             self.assertEqual(config.env("CODEX_SESSION_ID"), "test-session")
             self.assertEqual(config.env("OTHER"), "test-only")
-            self.assertIn("# preserve", config.ENV_FILE.read_text())
-            self.assertNotIn("codex_model", json.loads(config.SETTINGS_FILE.read_text()))
+            self.assertIn("# preserve", config.ENV_FILE.read_text(encoding="utf-8-sig"))
+            self.assertNotIn("codex_model", json.loads(config.SETTINGS_FILE.read_text(encoding="utf-8")))
             self.assertEqual(config.load_settings()["codex_model"], "chosen-model")
-            before = config.ENV_FILE.read_text()
+            before = config.ENV_FILE.read_text(encoding="utf-8-sig")
             with self.assertRaises(ValueError): config.save_settings({"codex_model": "bad\nCODEX_SESSION_ID=changed"})
-            self.assertEqual(config.ENV_FILE.read_text(), before)
+            self.assertEqual(config.ENV_FILE.read_text(encoding="utf-8-sig"), before)
 
     def test_saved_model_is_passed_to_resume_without_new_session(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(config, "ENV_FILE", Path(folder) / ".env"):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(config, "ENV_FILE", Path(folder) / ".env"), \
+             patch.object(config, "SETTINGS_FILE", Path(folder) / "settings.json"), \
+             patch.object(config, "ensure_layout"):
             config.ENV_FILE.write_text("CODEX_MODEL=chosen-model\nCODEX_SESSION_ID=test-session\nCODEX_CLI_PATH=mock-codex\n")
             analysis = {"summary": "test", "likely_causes": [], "suggestions": [], "evidence_sufficient": False, "allow_retry": False, "retry_reason": "test", "risk": "high"}
             def fake_run(command, **kwargs):
@@ -49,6 +52,22 @@ class ModelConfigTests(unittest.TestCase):
             self.assertIn("test-session", command)
             self.assertEqual(command[1:3], ["exec", "resume"])
             self.assertEqual(result["model"], "chosen-model")
+
+    def test_timeout_cli_runs_in_isolation_and_does_not_resume(self):
+        def fake_run(command, **kwargs):
+            Path(command[command.index("-o") + 1]).write_text('{"action":"review"}')
+            return subprocess.CompletedProcess(command, 0, "", "")
+        with patch.object(codex_ai, "env", side_effect=lambda key, default="": default), \
+             patch.object(codex_ai.subprocess, "run", side_effect=fake_run) as run:
+            result, _ = codex_ai.run_structured("test", Path("schema.json"), tools_disabled=True)
+        command = run.call_args.args[0]
+        self.assertEqual(result["action"], "review")
+        self.assertNotIn("resume", command)
+        self.assertIn("--ephemeral", command)
+        self.assertIn("--ignore-user-config", command)
+        self.assertIn("shell_tool", command)
+        self.assertIn("apps", command)
+        self.assertNotEqual(Path(run.call_args.kwargs["cwd"]), codex_ai.PROJECT_DIR)
 
 
 class TooltipTests(unittest.TestCase):
