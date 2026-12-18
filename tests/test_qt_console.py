@@ -38,12 +38,71 @@ class QtConsoleLogicTests(unittest.TestCase):
             (Path(folder) / "anomalies.ndjson").write_text(
                 "\n".join(json.dumps(r, ensure_ascii=False) for r in records), encoding="utf-8-sig")
             rows = _scan_tray_rows(notices)
-        self.assertEqual(set(rows), {"0", "7"})  # ID 8 absent from the ledger, e.g. recycled
+        self.assertEqual(set(rows), {"0", "4", "7"})  # ID 8 absent from the ledger, e.g. recycled
         self.assertNotIn("sensitive", str(rows))
         self.assertIn("按钮超时", rows["0"]["summary"])
         self.assertEqual(rows["0"]["task"], "库存核对")
-        self.assertEqual(rows["0"]["robot"], "bot1")
+        self.assertEqual(rows["4"]["retryState"], "accepted")
         self.assertEqual(rows["7"]["summary"], "子任务未执行（已取消）")
+
+    def test_tray_shortens_actual_ledger_pattern_and_never_repeats_task_or_ai(self):
+        import json
+        from app.qt_console import _scan_tray_rows, _tray_batch, _tray_message
+        task = "不定时_京东自营_退货下退单预约03"
+        raw = ("【[已遮盖]】任务失败，在【飞书台账】中第256行：出错："
+               "已提交 0 单 | 已提交跳过14单 | 待处理或异常 3 单 | 令牌：private")
+        record = {"needsAttention": True, "job": {"jobUuid": "id", "taskName": task, "remark": raw},
+                  "analysis": {"summary": f"任务「{task}」已经重试成功", "allow_retry": True},
+                  "autoRetry": {"accepted": True, "response": {"token": "private"}}}
+        notices = [{"type": "new_error", "jobUuid": "id"},
+                   {"type": "analysis", "jobUuid": "id", "message": record["analysis"]["summary"]}]
+        with tempfile.TemporaryDirectory() as folder, patch("app.qt_console.DATA_DIR", Path(folder)):
+            (Path(folder) / "anomalies.ndjson").write_text(json.dumps(record), encoding="utf-8")
+            rows = _scan_tray_rows(notices)
+        entries = _tray_batch({"trayRows": rows, "notifications": notices}, {}, HandlingUpdateQueue())
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(_tray_message(entries[0]), (task, "飞书台账第256行，待处理或异常 3 单\nAI 自动重试已受理，结果待确认"))
+        self.assertNotIn("private", str(rows))
+
+    def test_tray_retry_uses_structured_state_only(self):
+        from app.qt_console import _tray_retry_state, _tray_summary
+        for item, expected in [
+            ({"analysis": {"allow_retry": True}}, "suggested"),
+            ({"analysis": {"allow_retry": False}}, "not_recommended"),
+            ({"autoRetry": {"accepted": False, "blocked_reasons": ["guard"]}}, "blocked"),
+            ({"aiState": "failed_waiting"}, "ai_failed"),
+            ({"aiState": "failed_waiting", "analysis": {"allow_retry": True}}, "unknown"),
+            ({"aiState": "skipped_loop"}, "not_retried"),
+            ({"autoRetry": {"accepted": "true"}}, "unknown"),
+            ({"analysis": {"summary": "已重试成功"}}, "unknown"),
+        ]:
+            self.assertEqual(_tray_retry_state(item), expected)
+        self.assertEqual(_tray_summary("读取超时 30 秒。请检查网络", "导出"), "读取超时 30 秒")
+        self.assertEqual(_tray_summary("任务失败，出错：按钮定位超时 https://example.invalid/a", "导出"), "按钮定位超时")
+        self.assertEqual(_tray_summary("【[已遮盖]】", "导出"), "")
+        self.assertEqual(_tray_summary("读取失败 3 单", "3"), "读取失败 3 单")
+        self.assertEqual(_tray_summary("3 单尚未处理", "3"), "3 单尚未处理")
+        self.assertEqual(_tray_summary("导出失败", "导出"), "导出失败")
+        self.assertEqual(_tray_summary("任务「日报」执行失败，读取超时", "日报"), "读取超时")
+
+    def test_tray_differentiates_retry_refusal_from_unknown_submission(self):
+        from app.qt_console import _tray_retry_state
+        from rpa_monitor import monitor
+        from rpa_monitor.yingdao import OpenAPIError
+        for error, expected in ((OpenAPIError(403), "failed"), (OpenAPIError(503, transient=True), "unknown"),
+                                (TimeoutError(), "unknown"), (OSError("local save failed"), "unknown")):
+            record = {"job": {"jobUuid": "id", "taskName": "报表导出"}, "needsAttention": True}
+            with patch.object(monitor, "analyze", return_value={"allow_retry": True}), \
+                    patch.object(monitor, "automatic_retry", side_effect=error):
+                _, notices = monitor._analyze_pending([record], [], {"ai_auto_retry": True})
+                self.assertEqual(record["aiState"], "done")
+                self.assertEqual(record["nextAiAttempt"], "")
+                self.assertEqual(_tray_retry_state(record), expected)
+                _, repeated = monitor._analyze_pending([record], [], {"ai_auto_retry": True})
+                self.assertEqual(repeated, [])
+                monitor.automatic_retry.assert_called_once()
+            self.assertEqual(notices[0]["retryState"], expected)
+            self.assertNotIn("分析失败", notices[0]["message"])
 
     def test_tray_worker_enriches_scan_only(self):
         import json
@@ -208,32 +267,63 @@ class HandlingResponseTests(unittest.TestCase):
                 window.show_scan_alerts(result)
                 window.tray.showMessage.assert_called_once()
                 title, body = window.tray.showMessage.call_args.args[:2]
-                self.assertIn("每日_导出", title)
-                for expected in ("bot1", "10:35", "定位超时", "检查选择器"):
-                    self.assertIn(expected, body)
-                self.assertNotIn("fake", body)
+                self.assertEqual(title, "每日_导出")
+                self.assertEqual(body, "定位超时\nAI 自动重试状态待核实")
+                from app.qt_console import QIcon, _sentinel_icon
+                self.assertIsInstance(window.tray.showMessage.call_args.args[2], QIcon)
+                self.assertFalse(_sentinel_icon().isNull())
+                window.tray_timer.stop()
                 window.tray.showMessage.reset_mock()
 
-    def test_tray_batch_keeps_followup_and_other_messages(self):
-        self.window.tray = Mock()
-        self.window.show_scan_alerts({"notifications": [
-            {"jobUuid": uid, "title": uid, "message": "读取超时", "type": "new_error"}
-            for uid in ("one", "two", "three")]})
-        title, body = self.window.tray.showMessage.call_args.args[:2]
-        self.assertIn("3 条", title)
-        self.assertIn("one", body)
-        self.assertIn("two", body)
-        self.assertIn("另有 1 条", body)
-        self.window.show_scan_alerts({"notifications": [
+    def test_tray_batch_shows_each_target_in_order_and_preserves_followups(self):
+        window = self.window
+        window.tray = Mock()
+        notices = [{"jobUuid": uid, "title": uid, "message": "读取超时", "type": "new_error"}
+                   for uid in ("one", "two", "three")]
+        window.show_scan_alerts({"notifications": notices})
+        window.show_scan_alerts({"notifications": notices})
+        self.assertEqual(window.tray.showMessage.call_count, 1)
+        self.assertEqual(window.tray_target, "one")
+        for uid in ("two", "three"):
+            window.tray_timer.stop()
+            window._show_next_tray_alert()
+            self.assertEqual(window.tray_target, uid)
+            self.assertEqual(window.tray.showMessage.call_args.args[0], uid)
+        window.tray_timer.stop()
+        window.show_scan_alerts({"notifications": [
             {"jobUuid": "one", "title": "one", "type": "ai_failed", "message": "AI分析失败，已转人工判断"},
             {"title": "同步提醒", "type": "other", "message": "连接未恢复"}]})
-        body = self.window.tray.showMessage.call_args.args[1]
-        self.assertIn("AI分析失败", body)
-        self.assertIn("连接未恢复", body)
-        self.window.handling_updates.enqueue("pending", "ignored")
-        self.window.show_scan_alerts({"notifications": [{"jobUuid": "pending", "type": "new_error"}]})
-        self.window.show_scan_alerts({"notifications": []})
-        self.assertEqual(self.window.tray.showMessage.call_count, 2)
+        self.assertIn("AI 分析失败", window.tray.showMessage.call_args.args[1])
+        window.tray_timer.stop()
+        window._show_next_tray_alert()
+        self.assertEqual(window.tray.showMessage.call_args.args[:2], ("同步提醒", "连接未恢复"))
+        window.handling_updates.enqueue("pending", "ignored")
+        window.show_scan_alerts({"notifications": [{"jobUuid": "pending", "type": "new_error"}]})
+        self.assertFalse(window.tray_queue)
+
+    def test_tray_limits_backfills_and_skips_handled_or_stale_entries(self):
+        window = self.window
+        window.tray = Mock()
+        notices = [{"jobUuid": str(n), "title": f"任务{n}", "type": "new_error"} for n in range(25)]
+        result = {"notifications": notices, "trayRows": {
+            str(n): {"when": datetime(2026, 12, n+1)} for n in range(25)}}
+        window.show_scan_alerts(result)
+        window.show_scan_alerts(result)
+        self.assertEqual(window.tray_target, "24")
+        self.assertEqual(len(window.tray_queue), 2)
+        window.handling_updates.enqueue("23", "resolved")
+        window.tray_timer.stop()
+        window._show_next_tray_alert()
+        self.assertEqual(window.tray_target, "22")
+        self.assertEqual(window.tray.showMessage.call_count, 2)
+        self.assertIn("另有 22 条", window.tray.showMessage.call_args.args[1])
+        window.show_scan_alerts(result)
+        self.assertFalse(window.tray_queue)
+        window.show_scan_alerts({"notifications": [{"jobUuid": "two", "type": "new_error"}]})
+        window.tray_queue[0]["expires"] = 0
+        window.tray_timer.stop()
+        window._show_next_tray_alert()
+        self.assertEqual(window.tray.showMessage.call_count, 2)
 
     def test_tray_click_opens_record_and_clears_conflicting_filters(self):
         window = self.window

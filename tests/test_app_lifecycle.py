@@ -93,10 +93,17 @@ class Window(base):
     def check_ready(self):
         marker=folder/'grand.pid'
         if not marker.exists() or not (folder/"worker.pid").exists(): return
-        try: grand=int(marker.read_text(encoding='utf-8-sig').strip())
-        except ValueError: return
+        # A marker can exist while its writer still holds it open or before
+        # the PID has been flushed. Keep polling until BOTH reads succeed.
+        try:
+            grand=int(marker.read_text(encoding='utf-8-sig').strip())
+            worker=int((folder/"worker.pid").read_text().strip())
+        except (ValueError, OSError):
+            return
         self.ready.stop()
-        (folder/'pids.json').write_text(json.dumps([os.getpid(),self.ps.pid,grand,int((folder/"worker.pid").read_text())]))
+        tmp=folder/'pids.tmp'
+        tmp.write_text(json.dumps([os.getpid(),self.ps.pid,grand,worker]))
+        tmp.replace(folder/'pids.json')
         if sys.argv[4]=='True': self.handling_updates.enqueue('stuck','resolved')
         QTimer.singleShot(300,self.trigger_exit)
     def trigger_exit(self):

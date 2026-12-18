@@ -10,7 +10,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import storage
+from . import config, storage
 from .yingdao import OpenAPIError, YingdaoClient
 
 FILE = "robot_watch.json"
@@ -194,6 +194,7 @@ class RobotWatch:
 
     def __init__(self):
         self._client = None
+        self._client_stamp = None
         self._fetch_lock = threading.Lock()
         self._fault = ""
 
@@ -255,8 +256,13 @@ class RobotWatch:
                 if _slot(start) <= initial["slot"] or not any(row["evening"] for row in initial["robots"]):
                     return
             try:
-                if self._client is None:
+                try:
+                    stamp = config.ENV_FILE.stat().st_mtime_ns
+                except FileNotFoundError:
+                    stamp = 0
+                if self._client is None or self._client_stamp != stamp:
                     self._client = YingdaoClient()
+                    self._client_stamp = stamp
                 clients = _read_clients(self._client)
             except Exception as exc:
                 self._client = None
