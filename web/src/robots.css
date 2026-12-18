@@ -1,0 +1,221 @@
+.robot-controls > span,
+.robot-warning,
+.robot-summary,
+.robot-row > strong,
+.robot-row > label,
+.robot-detail h2,
+.robot-check,
+.robot-log > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.robot-controls > span,
+.robot-summary > span,
+.robot-row time,
+.robot-detail p,
+.robot-log time {
+  color: var(--muted);
+  font-size: 13px;
+}
+.robot-controls b {
+  color: var(--text);
+  font-weight: 600;
+}
+.robot-controls > span {
+  padding-right: 5px;
+}
+.robot-warning {
+  padding: 11px 14px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--orange) 10%, var(--card));
+}
+.robot-warning svg {
+  color: var(--orange);
+}
+.robot-panel {
+  overflow: hidden;
+}
+.robot-summary {
+  padding: 15px 20px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.robot-columns {
+  display: grid;
+  grid-template-columns: minmax(84px, 1fr) minmax(88px, 1fr) minmax(100px, 1.12fr) repeat(
+      3,
+      minmax(70px, 1fr)
+    ) minmax(115px, 1.25fr) minmax(84px, 0.85fr);
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding: 0 20px;
+}
+.robot-labels {
+  background: var(--soft);
+  font-size: 13px;
+  color: var(--muted);
+  min-height: 41px;
+}
+.robot-labels > span:nth-child(n + 4) {
+  text-align: center;
+}
+.robot-row {
+  min-height: 57px;
+}
+.robot-row:hover {
+  background: var(--soft);
+}
+.robot-row > strong svg {
+  color: var(--blue);
+}
+.robot-row > .badge {
+  justify-self: start;
+}
+.robot-row > label {
+  justify-content: center;
+  cursor: pointer;
+  min-height: 42px;
+  border-radius: 8px;
+}
+.robot-row > label:hover {
+  background: var(--tint);
+}
+.robot-row > label span {
+  display: none;
+}
+.robot-row .robot-latent input {
+  accent-color: var(--muted);
+  opacity: 0.55;
+}
+.robot-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+  margin-top: 16px;
+}
+.robot-detail .card {
+  padding: 17px 20px;
+}
+.robot-detail h2 svg {
+  color: var(--blue);
+}
+.robot-detail h2 small {
+  margin-left: auto;
+  font-weight: 400;
+}
+.robot-detail p {
+  margin-top: 10px;
+  line-height: 1.7;
+}
+.robot-check {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  color: var(--blue);
+  border-radius: 8px;
+  background: var(--tint);
+  font-size: 13px;
+  padding: 10px 12px;
+  margin-top: 13px;
+}
+.robot-check strong {
+  font-weight: 500;
+}
+.robot-log {
+  max-height: 130px;
+  overflow: auto;
+  scrollbar-width: thin;
+  margin-top: 7px;
+}
+.robot-log > div {
+  padding: 7px 0;
+  gap: 16px;
+  font-size: 13px;
+}
+.robot-log > div + div {
+  border-top: 1px solid var(--line);
+}
+.robot-log time {
+  white-space: nowrap;
+}
+@media (min-width: 1000px) and (max-height: 810px) {
+  .robots-page.page {
+    padding-top: 15px;
+  }
+  .robots-page .heading {
+    margin-bottom: 14px;
+  }
+  .robot-summary {
+    padding-block: 11px;
+  }
+  .robot-row {
+    min-height: 46px;
+  }
+  .robot-detail {
+    margin-top: 12px;
+  }
+  .robot-detail .card {
+    padding-block: 12px;
+  }
+  .robot-labels {
+    min-height: 36px;
+  }
+}
+@media (max-width: 935px) {
+  .robot-summary {
+    padding: 14px;
+  }
+  .robot-controls > span {
+    flex-basis: 100%;
+  }
+  .robot-labels {
+    display: none;
+  }
+  .robot-row {
+    grid-template-columns: repeat(4, 1fr);
+    padding: 12px 14px 6px;
+    gap: 5px;
+  }
+  .robot-row > button {
+    grid-area: 1/4;
+    justify-self: end;
+  }
+  .robot-row > label {
+    font-size: 13px;
+    justify-content: flex-start;
+  }
+  .robot-row > label span {
+    display: inline;
+  }
+  .robot-detail {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 665px) {
+  .robot-row {
+    grid-template-columns: 1fr 1fr;
+  }
+  .robot-row > button {
+    grid-area: 2/2;
+    justify-self: start;
+  }
+  .robot-row > label {
+    min-height: 36px;
+  }
+  .robot-controls .btn {
+    padding: 0 8px;
+    gap: 5px;
+  }
+  .robot-detail .card {
+    padding: 14px;
+  }
+  .robot-detail h2 {
+    flex-wrap: wrap;
+  }
+  .robot-log > div {
+    align-items: flex-start;
+    gap: 8px;
+  }
+}

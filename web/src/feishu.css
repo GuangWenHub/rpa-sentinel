@@ -1,0 +1,280 @@
+.fs-panel {
+  container-type: inline-size;
+  font-variant-numeric: tabular-nums;
+}
+.fs-summary,
+.fs-tools,
+.fs-account,
+.fs-cal-head,
+.fs-cal-head h3,
+.fs-nav,
+.fs-foot,
+.fs-foot span,
+.fs-info,
+.fs-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fs-tools,
+.fs-foot,
+.fs-cal-head,
+.fs-summary {
+  flex-wrap: wrap;
+  gap: 10px 17px;
+}
+.fs-tools {
+  margin-top: 10px;
+}
+.fs-status {
+  --state: var(--muted);
+  display: inline-flex;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--state);
+  white-space: nowrap;
+}
+.fs-status::before,
+.fs-foot span[data-state]::before {
+  content: '';
+  background: var(--state);
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.fs-status[data-state='已连接'],
+.fs-foot span[data-state='上班'] {
+  --state: color-mix(in srgb, var(--green) 76%, var(--text));
+}
+.fs-status[data-state='检测中'] {
+  --state: var(--blue);
+}
+.fs-status[data-state='检测失败'] {
+  --state: var(--red);
+}
+.fs-summary {
+  background: var(--soft);
+  border-radius: 12px;
+  padding: 14px 16px;
+  justify-content: space-between;
+  border: 1px solid var(--line);
+}
+.fs-summary strong {
+  display: block;
+  font-size: 15px;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
+.fs-account {
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+.fs-account > div {
+  min-width: 0;
+}
+.fs-account strong {
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.fs-avatar {
+  background: var(--tint);
+  color: var(--blue);
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  overflow: hidden;
+  flex: none;
+  border: 1px solid color-mix(in srgb, var(--blue) 12%, transparent);
+  border-radius: 50%;
+  font-weight: 600;
+  font-size: 18px;
+}
+.fs-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.fs-cli {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+.cfg-panel .fs-info {
+  margin: 9px 0 16px;
+  overflow-wrap: anywhere;
+}
+.cfg-panel .fs-info svg {
+  color: var(--blue);
+}
+.cfg-panel .fs-warning,
+.cfg-panel .fs-warning svg {
+  color: color-mix(in srgb, var(--red) 78%, var(--text));
+  overflow-wrap: anywhere;
+}
+.fs-calendar {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.fs-cal-head {
+  justify-content: space-between;
+}
+.fs-cal-head h3 svg {
+  color: var(--blue);
+}
+.fs-example {
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--orange) 12%, var(--card));
+  color: color-mix(in srgb, var(--orange) 58%, var(--text));
+  font-weight: 500;
+}
+.fs-nav {
+  gap: 3px;
+}
+.fs-nav b {
+  min-width: 100px;
+  text-align: center;
+}
+.fs-nav .btn {
+  margin-left: 7px;
+  height: 30px;
+  padding: 0 10px;
+}
+.fs-week,
+.fs-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+.fs-week {
+  margin: 12px 0 8px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+.fs-day {
+  min-height: clamp(43px, 5.9dvh, 72px);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  padding: 7px 12px;
+  font-size: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+}
+.fs-day b {
+  font-weight: 600;
+}
+.fs-day span {
+  color: var(--muted);
+  font-size: 12px;
+}
+.fs-day[data-state='上班'] {
+  background: color-mix(in srgb, var(--green) 7%, var(--card));
+  border-color: color-mix(in srgb, var(--green) 17%, var(--line));
+}
+.fs-day[data-state='上班'] span {
+  color: color-mix(in srgb, var(--green) 68%, var(--text));
+}
+.fs-day[data-state='未知'],
+.fs-day[data-state='未读取'] {
+  background: var(--card);
+  border-style: dashed;
+}
+.fs-day[data-state='未读取'] {
+  color: var(--muted);
+}
+.fs-day[aria-current='date'] {
+  border: 1px solid var(--blue);
+  box-shadow: inset 0 0 0 1px var(--blue);
+  color: var(--blue);
+}
+.fs-foot {
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.fs-foot span {
+  --state: var(--muted);
+  gap: 5px;
+}
+.fs-foot span[data-state='休息'] {
+  --state: #95a9c8;
+}
+.fs-foot b {
+  color: var(--text);
+}
+.fs-foot small {
+  margin-left: auto;
+}
+@media (max-height: 810px) and (min-width: 1021px) {
+  .cfg-panel:has(.fs-panel) {
+    padding-block: 16px;
+  }
+  .fs-summary {
+    padding-block: 10px;
+  }
+  .cfg-panel .fs-info {
+    margin: 7px 0 9px;
+  }
+  .fs-calendar {
+    padding-top: 8px;
+  }
+  .fs-week {
+    margin: 6px 0;
+  }
+  .fs-day {
+    min-height: 39px;
+    padding-block: 5px;
+  }
+  .fs-foot {
+    margin-top: 8px;
+  }
+}
+@container (max-width:650px) {
+  .fs-day {
+    padding-inline: 6px;
+  }
+  .fs-summary {
+    gap: 12px;
+  }
+  .fs-account,
+  .fs-cli {
+    flex-basis: 40%;
+  }
+}
+@container (max-width:510px) {
+  .fs-grid,
+  .fs-week {
+    gap: 4px;
+  }
+  .fs-day {
+    flex-direction: column;
+    justify-content: center;
+    padding: 5px 0;
+  }
+  .fs-day span {
+    font-size: 11px;
+  }
+  .fs-account {
+    flex: 1 1 100%;
+  }
+  .fs-summary .btn {
+    width: 100%;
+  }
+  .fs-foot {
+    gap: 5px 9px;
+  }
+  .fs-foot small {
+    width: 100%;
+  }
+  .fs-nav {
+    flex: 1 1 100%;
+    justify-content: space-between;
+  }
+}
