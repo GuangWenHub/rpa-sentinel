@@ -44,14 +44,16 @@ button:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
-input[type='checkbox'] {
+input[type='checkbox'],
+input[type='radio'] {
+  flex: none;
   width: 15px;
   height: 15px;
   accent-color: var(--blue);
   cursor: pointer;
   margin: 0;
 }
-input:not([type='checkbox']):not([type='range']),
+input:not([type='checkbox']):not([type='range']):where(:not([type='radio'], [type='file'])),
 textarea,
 select {
   height: 36px;
@@ -688,13 +690,24 @@ main {
 }
 .table {
   overflow-x: auto;
+  container-type: inline-size;
+}
+.table-content {
+  --run-tools: 412px;
+  --issue-tools: 288px;
+}
+.table:not(.compact) .th,
+.vlist {
+  scrollbar-gutter: stable;
+}
+.table:not(.compact) .th {
+  overflow: hidden;
 }
 .tr {
   display: grid;
   align-items: center;
   gap: 10px;
   padding: 0 20px;
-  min-width: 840px;
   height: 68px;
   font-size: 13px;
   border-bottom: 1px solid var(--line);
@@ -896,7 +909,6 @@ main {
   border-radius: 5px;
   padding: 3px 7px;
 }
-.shell .retry-warning,
 .connection-bar {
   color: color-mix(in srgb, var(--orange) 73%, var(--text));
   padding: 10px 14px;
@@ -1061,13 +1073,36 @@ main {
   margin-left: auto;
 }
 .vlist {
-  min-width: 840px;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   height: clamp(300px, calc(100dvh - 405px), 960px);
   overflow-anchor: none;
 }
 .records .vlist {
   height: clamp(300px, calc(100dvh - 350px), 1080px);
+}
+@container (max-width:1010px) {
+  .table-content {
+    --run-tools: 310px;
+    --issue-tools: 233px;
+  }
+  .table .tr {
+    padding-inline: 14px;
+    gap: 8px;
+  }
+  .table .row-tools :is(.op, .link) svg {
+    display: none;
+  }
+  .table .row-tools .op {
+    padding-inline: 3px;
+  }
+  .table .row-tools .row-schedule,
+  .table:not(.records) .row-tools .op.row-retry {
+    min-width: 48px;
+  }
+  .table .row-tools .link {
+    padding-inline: 2px;
+  }
 }
 .popup {
   border: none;
@@ -1255,9 +1290,63 @@ dialog::backdrop {
 .dialogtext > .fake {
   font-size: clamp(11px, 2.1vw, 22px);
 }
-.dialogtext input {
+/* Only text fields should fill the content area. Choice controls keep their
+   intrinsic square across all dialogs, filter menus and table headers. */
+.dialogtext > :is(input:not([type]), input[type='text'], input[type='search'], textarea) {
   width: 100%;
   margin-bottom: 8px;
+}
+.dialogtext.column-picker {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding-block: 18px;
+}
+.column-option {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.column-option:has(:checked) {
+  color: var(--blue);
+  background: var(--tint);
+  border-color: color-mix(in srgb, var(--blue) 27%, var(--card));
+}
+.column-option:hover,
+.column-option:focus-within {
+  border-color: var(--blue);
+}
+.column-option input[type='checkbox'] {
+  width: 17px;
+  height: 17px;
+}
+.popup .column-buttons .btn:first-child {
+  margin-right: auto;
+}
+.popup .column-buttons .btn.primary {
+  min-width: 82px;
+}
+.popup .action-summary {
+  overflow-wrap: anywhere;
+}
+.popup .action-summary p {
+  margin: 6px 0 0;
+  line-height: 1.6;
+  font-size: 13px;
+}
+.popup .action-summary small {
+  display: block;
+  margin-top: 8px;
+}
+@media (max-width: 360px) {
+  .dialogtext.column-picker {
+    grid-template-columns: 1fr;
+  }
 }
 .hit,
 .logitem {

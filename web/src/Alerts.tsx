@@ -1,7 +1,12 @@
 import { useEffect, useState } from 'react'
 import { Bell, Check, CheckCheck, ChevronRight, CircleAlert, Inbox, X } from 'lucide-react'
-import { clock, day, problems, read, remember, today, type Run } from './data'
-import { SystemNotifications, type useSystemNotifications } from './SystemNotifications'
+import { clock, day, read, remember, today, type Run } from './data'
+import {
+  SystemNotifications,
+  pendingAI,
+  errorBrief,
+  type useSystemNotifications,
+} from './SystemNotifications'
 import './alerts.css'
 
 function useIds(key: string) {
@@ -51,13 +56,8 @@ function AlertLine({ r, open, unread }: { r: Run; open: (r: Run) => void; unread
       <span className={'alert-indicator ' + (unread ? 'fresh' : '')} />
       <span className="alert-copy">
         <strong>{r.name}</strong>
-        <span>
-          {problems[r.problem][0]} · {problems[r.problem][1]}
-        </span>
-        <small>
-          {clock(r.time)}　·　{r.robot}
-          {r.loop ? '　·　连续异常 ' + r.streak + ' 次' : ''}
-        </small>
+        <span>{errorBrief(r)}</span>
+        <small className="alert-ai">{pendingAI}</small>
       </span>
       <ChevronRight size={16} />
     </button>
@@ -227,7 +227,7 @@ export function AlertCenter({
                   <button
                     key={action}
                     className="link"
-                    title={action === '重试' ? '显示风险并确认模拟重试' : '将本条标为' + action}
+                    title={action === '重试' ? '确认重试原执行' : '将本条标为' + action}
                     disabled={action === '重试' && (!canRun || retryPending.has(r.id))}
                     onClick={() => handle(r, action)}
                   >

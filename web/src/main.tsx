@@ -58,10 +58,9 @@ import {
   pageNames,
   landingPage,
   saveLanding,
-  sampleRetries,
   restoreConfig,
   retryProtection,
-  records,
+  makeRuns,
   today,
   day,
   clock,
@@ -82,14 +81,15 @@ import { useSystemNotifications } from './SystemNotifications'
 import Plans from './Plans'
 import Stats from './Stats'
 import Settings from './Settings'
-import { localConnected, reopen, useFeishu } from './localClient'
-import LiveRobots from './LiveRobots'
+import type { FeishuModel } from './Feishu'
 import { Overview } from './Overview'
 import Health from './Health'
 import Robots, { useRobots } from './Robots'
 import { ExecutionActions, ExecutionPrompt, useExecutionActions, type ExecModel } from './ExecutionActions'
 import { AlertCard, AlertCenter, useAlerts } from './Alerts'
 
+const records = makeRuns()
+const sampleRetries: Retries = { [records[9].id]: '运行中', [records[20].id]: '等待调度' }
 const navIcons = [
   LayoutGrid,
   CircleAlert,
@@ -251,20 +251,19 @@ function Table({
   scheduled,
 }: TableProps) {
   const wrap = useRef<HTMLDivElement>(null)
-  const widths = [
-    all || compact ? 'minmax(233px,1.5fr)' : 'minmax(239px,1.35fr)',
-    all || compact ? '119px' : '107px',
-    '',
-    all ? 'minmax(102px,.75fr)' : compact ? 'minmax(214px,1.8fr)' : 'minmax(215px,2.05fr)',
-    compact ? '110px' : all ? '92px' : '84px',
-    compact ? '148px' : all ? '412px' : '288px',
-  ]
-  const cols = widths.filter((w, i) => !!w && !hidden.includes(i)).join(' ')
-  const minWidth = widths.reduce(
-    (n, w, i) => (hidden.includes(i) || !w ? n : n + parseInt(w.replace('minmax(', '')) + 10),
-    34,
-  )
-  const grid = { gridTemplateColumns: cols, minWidth }
+  // The table owns horizontal scrolling. The list only scrolls vertically, so
+  // its scrollbar never creates a second horizontal bar below the same rows.
+  const columns: readonly (readonly [string, number])[] = [
+    ['minmax(194px,1.4fr)', 194],
+    ['110px', 110],
+    ['', 0], // The robot appears under the task name.
+    all ? ['minmax(86px,.65fr)', 86] : ['minmax(162px,2fr)', 162],
+    compact ? ['92px', 92] : ['84px', 84],
+    compact ? ['138px', 138] : all ? ['var(--run-tools)', 310] : ['var(--issue-tools)', 233],
+  ] as const
+  const shown = columns.filter(([w], i) => w && !hidden.includes(i))
+  const minWidth = shown.reduce((sum, [, w]) => sum + w, 28 + 8 * (shown.length - 1) + (compact ? 0 : 18))
+  const grid = { gridTemplateColumns: shown.map(([w]) => w).join(' ') }
   const show = useVirtualizer({
     count: compact ? 0 : rows.length,
     getScrollElement: () => wrap.current,
@@ -383,7 +382,7 @@ function Table({
                 title={
                   scheduled.reserved.has(r.id)
                     ? '查看或撤销未触发的操作'
-                    : '定时再次执行、空闲后重试或延时停止'
+                    : '定时重试、空闲后重试、定时再次执行或延时停止'
                 }
                 onClick={() => scheduled.open(scheduled.reserved.has(r.id) ? undefined : r)}
               >
@@ -428,7 +427,7 @@ function Table({
                     ? '已安排操作，请在执行记录查看进度'
                     : !canRun
                       ? '连接中断，请先恢复连接'
-                      : '对原异常重试，需确认风险'
+                      : '重试原异常执行'
                 }
                 onClick={() => retry(r)}
               >
@@ -447,30 +446,32 @@ function Table({
   }
   return (
     <div className={'table ' + (compact ? 'compact ' : '') + (all ? 'records' : '')}>
-      <div className="tr th" style={grid}>
-        {[
-          '任务名称' + (hidden.includes(2) ? '' : ' / 机器人'),
-          byFailure ? '异常时间' : '触发时间',
-          '',
-          all ? '运行耗时' : '异常摘要',
-          compact ? '重试进度' : all ? '运行状态' : '处理状态',
-          '操作',
-        ].map((name, i) => name && !hidden.includes(i) && <span key={name}>{name}</span>)}
-      </div>
-      {!rows.length ? (
-        <div className="empty">
-          <Inbox size={30} />
-          {empty || '没有匹配记录，试试其他筛选条件'}
+      <div className="table-content" style={{ minWidth }}>
+        <div className="tr th" style={grid}>
+          {[
+            '任务名称' + (hidden.includes(2) ? '' : ' / 机器人'),
+            byFailure ? '异常时间' : '触发时间',
+            '',
+            all ? '运行耗时' : '异常摘要',
+            compact ? '重试进度' : all ? '运行状态' : '处理状态',
+            '操作',
+          ].map((name, i) => name && !hidden.includes(i) && <span key={name}>{name}</span>)}
         </div>
-      ) : compact ? (
-        rows.slice(0, 6).map((r) => row(r))
-      ) : (
-        <div className="vlist" ref={wrap} style={{ minWidth }}>
-          <div style={{ height: show.getTotalSize(), position: 'relative' }}>
-            {show.getVirtualItems().map((v) => row(rows[v.index], v.start))}
+        {!rows.length ? (
+          <div className="empty">
+            <Inbox size={30} />
+            {empty || '没有匹配记录，试试其他筛选条件'}
           </div>
-        </div>
-      )}
+        ) : compact ? (
+          rows.slice(0, 6).map((r) => row(r))
+        ) : (
+          <div className="vlist" ref={wrap}>
+            <div style={{ height: show.getTotalSize(), position: 'relative' }}>
+              {show.getVirtualItems().map((v) => row(rows[v.index], v.start))}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   )
 }
@@ -708,14 +709,14 @@ function RunList({
         </div>
         {choosing && (
           <Modal title="选择显示列" close={() => choose(false)}>
-            <div className="dialogtext">
+            <div className="dialogtext column-picker">
               {[
                 byFailure ? '异常时间' : '触发时间',
                 '机器人',
                 all ? '运行耗时' : '异常摘要',
                 all ? '运行状态' : '处理状态',
               ].map((s, i) => (
-                <label className="hit" key={s}>
+                <label className="column-option" key={s}>
                   <input
                     type="checkbox"
                     title={s === '机器人' ? '在任务名下方显示机器人' : '切换显示' + s}
@@ -726,25 +727,25 @@ function RunList({
                       hide(a)
                     }}
                   />
-                  {s}
+                  <span>{s}</span>
                 </label>
               ))}
-              <div style={{ marginTop: 18 }} className="actions">
-                <button
-                  className="btn"
-                  title="重新显示全部表格字段"
-                  onClick={() => {
-                    hide([])
-                    remember(columnKey, [])
-                  }}
-                >
-                  恢复默认
-                </button>
-                <button title="关闭列设置并保留选择" className="btn primary" onClick={() => choose(false)}>
-                  完成
-                </button>
-              </div>
             </div>
+            <footer className="actions column-buttons">
+              <button
+                className="btn"
+                title="重新显示全部表格字段"
+                onClick={() => {
+                  hide([])
+                  remember(columnKey, [])
+                }}
+              >
+                恢复默认
+              </button>
+              <button title="关闭列设置并保留选择" className="btn primary" onClick={() => choose(false)}>
+                完成
+              </button>
+            </footer>
           </Modal>
         )}
         <Table
@@ -761,40 +762,25 @@ function RunList({
     </div>
   )
 }
-function ConfirmRetry({
-  r,
-  config,
-  cancel,
-  confirm,
-}: {
-  r: Run
-  config: Config
-  cancel: () => void
-  confirm: () => void
-}) {
-  const protection = retryProtection(r, config)
+function ConfirmRetry({ r, cancel, confirm }: { r: Run; cancel: () => void; confirm: () => void }) {
   return (
     <Modal title="确认模拟重试" close={cancel}>
-      <div className="dialogtext">
+      <div className="dialogtext action-summary">
         <b>{r.name}</b>
         <p>
           {r.robot} · {day(r.time)} {clock(r.time)}
           <br />
           {problems[r.problem][0]} · {problems[r.problem][1]}
         </p>
-        {protection && <p className="retry-warning">自动重试已拦截 · {protection}。仍可手动确认。</p>}
-        <p>
-          立即重试可能超时或重复执行业务。请先检查机器是否空闲、数据是否已提交。本次仅模拟受理，不调用影刀。
-        </p>
-        <div className="actions">
-          <button className="btn" title="返回，保持原处理状态" onClick={cancel}>
-            取消
-          </button>
-          <button className="btn primary" title="加入模拟重试列表，等待回读结果" onClick={confirm}>
-            确认模拟重试
-          </button>
-        </div>
       </div>
+      <footer className="actions">
+        <button className="btn" title="返回，保持原处理状态" onClick={cancel}>
+          取消
+        </button>
+        <button className="btn primary" title="加入模拟重试列表，等待回读结果" onClick={confirm}>
+          确认模拟重试
+        </button>
+      </footer>
     </Modal>
   )
 }
@@ -847,7 +833,8 @@ function Detail({
     return () => cancelAnimationFrame(frame)
   }, [section])
   const err = r.state === '异常',
-    info = problems[r.problem]
+    info = problems[r.problem],
+    protection = err ? retryProtection(r, config) : ''
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(r.name)
@@ -990,6 +977,7 @@ function Detail({
                   )}
                 </>
               )}
+              {protection && <small>AI 自动重试已排除 · {protection}</small>}
             </div>
             {r.recovered && (
               <p className="evidence">
@@ -1039,7 +1027,7 @@ function Detail({
             </button>
             <button
               className="btn"
-              title="查看重试风险并确认，演示不调用影刀"
+              title="重试原执行，仅模拟，不调用影刀"
               disabled={!!phase || !canRun || repeatPending}
               onClick={retry}
             >
@@ -1180,8 +1168,8 @@ function App() {
     robotTimer.current = window.setTimeout(() => banner(''), 12000)
     countRobot((n) => Math.min(50, n + 1))
   }, [])
-  const feishu = useFeishu()
-  const robotModel = useRobots(canRun && !localConnected, robotAlert)
+  const feishu: FeishuModel = { pending: false, connected: false, check: () => {} }
+  const robotModel = useRobots(canRun, robotAlert)
   useEffect(() => {
     remember('robotUnread', robotUnread)
   }, [robotUnread])
@@ -1501,7 +1489,7 @@ function App() {
           )}
           <button className="sidefoot" onClick={() => dialog('about')} title="查看模拟范围或重置原型">
             <Monitor size={18} />
-            <span>{localConnected ? '本机预览' : '本地演示环境'}</span>
+            <span>交互演示</span>
             <ChevronRight size={15} />
           </button>
         </div>
@@ -1528,17 +1516,9 @@ function App() {
             <span>快速查找</span>
             <kbd>Ctrl K</kbd>
           </button>
-          <button
-            className="demo"
-            onClick={() => dialog('about')}
-            title={
-              localConnected
-                ? '仅飞书连接和机器人监测可访问本机服务，其他功能均为模拟'
-                : '模拟数据，不会修改真实记录'
-            }
-          >
+          <button className="demo" onClick={() => dialog('about')} title="模拟数据，不会修改真实记录">
             <i />
-            {localConnected && (page === 7 || page === 5) ? '本机连接' : '模拟数据'}
+            模拟数据
           </button>
           <button
             className="icon-btn"
@@ -1576,9 +1556,6 @@ function App() {
           </button>
         </header>
         <main ref={main}>
-          {reopen && (
-            <p role="alert">当前已切换为离线演示。需要读取飞书或机器人时，请重新双击「启动本机预览.vbs」。</p>
-          )}
           {page !== 6 && !online && (
             <div className="connection-bar" role="status">
               <WifiOff size={16} />
@@ -1672,11 +1649,7 @@ function App() {
               </div>
             )
           ) : page === 7 ? (
-            localConnected ? (
-              <LiveRobots />
-            ) : (
-              <Robots model={robotModel} />
-            )
+            <Robots model={robotModel} />
           ) : page === 6 ? (
             <Health
               {...{ config, service, restart, pluginOnline, settings }}
@@ -1745,9 +1718,7 @@ function App() {
           {...{ notify, config, save }}
         />
       )}
-      {confirm && (
-        <ConfirmRetry config={config} r={confirm} confirm={submitRetry} cancel={() => ask(undefined)} />
-      )}
+      {confirm && <ConfirmRetry r={confirm} confirm={submitRetry} cancel={() => ask(undefined)} />}
       {modal && (
         <Modal
           title={
@@ -1849,11 +1820,6 @@ function App() {
               </>
             ) : (
               <>
-                {localConnected && (
-                  <p>
-                    飞书连接可读取本人资料和排班。机器人状态可读取真实名单，保存并启用监测后可触发真实通知。重置演示不会停止监测。
-                  </p>
-                )}
                 <p>离线交互预览 · {day(today)} 16:20 的固定演示快照</p>
                 <p>
                   10,000 条执行记录、300 条异常和 189 个计划均为模拟。页面不会发起巡检、调用模型或修改影刀。

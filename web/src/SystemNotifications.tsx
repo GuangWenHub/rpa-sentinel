@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Monitor, BellRing } from 'lucide-react'
-import { clock, failureTime, problems, read, remember, type Run } from './data'
+import { problems, read, remember, type Run } from './data'
+
+// These notifications come only from the offline fixture. A pending item
+// has no accepted AI retry. Enabling a preference alone is not acceptance.
+export const pendingAI = 'AI 自动重试 · 未发起'
+export const errorBrief = (r: Run) => problems[r.problem][0] + ' · ' + problems[r.problem][1]
 
 function permission() {
   try {
@@ -44,7 +49,7 @@ export function useSystemNotifications() {
         return
       }
       try {
-        const n = new Notification('模拟 · ' + title, { body, tag: 'sentinel-' + tag, lang: 'zh-CN' })
+        const n = new Notification(title, { body: body + '（模拟）', tag: 'sentinel-' + tag, lang: 'zh-CN' })
         live.current.set(tag, n)
         n.onclick = () => {
           window.focus()
@@ -86,19 +91,7 @@ export function useSystemNotifications() {
     (fresh: Run[]) => {
       if (!fresh.length) return
       const r = fresh[0]
-      const extra = fresh.length > 1 ? '\n另有 ' + (fresh.length - 1) + ' 条，详见哨兵通知中心。' : ''
-      send(
-        r.name,
-        clock(failureTime(r)) +
-          ' · ' +
-          r.robot +
-          ' · ' +
-          problems[r.problem][0] +
-          '\n' +
-          problems[r.problem][1] +
-          extra,
-        'failure',
-      )
+      send(r.name, errorBrief(r) + '\n' + pendingAI, 'failure')
     },
     [send],
   )
@@ -111,7 +104,7 @@ export function useSystemNotifications() {
     scan,
     robot,
     test: () =>
-      send('每日_天猫超市_销售数据记录', 'bot1 · 页面元素定位超时，未找到「导出明细」按钮。', 'test'),
+      send('每日_天猫超市_销售数据记录', '页面元素定位超时 · 未找到「导出明细」按钮。\n' + pendingAI, 'test'),
   }
 }
 export function SystemNotifications({ system }: { system: ReturnType<typeof useSystemNotifications> }) {

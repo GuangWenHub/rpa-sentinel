@@ -81,7 +81,7 @@
   gap: 8px;
   flex-wrap: wrap;
 }
-.st-flex input {
+.st-flex input:where(:not([type='checkbox'], [type='radio'])) {
   flex: auto;
   min-width: 0;
 }

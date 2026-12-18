@@ -8,13 +8,14 @@ const exe = [
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
 ].find(existsSync)
 if (!exe) throw Error('需要本机 Chrome 或 Edge')
-const html = readFileSync(new URL('../dist/index.html', import.meta.url), 'utf8').replace(
+const html = readFileSync(new URL('../dist/live/index.html', import.meta.url), 'utf8').replace(
   "connect-src 'none'",
   "connect-src 'self'",
 )
-assert.ok(html.includes("connect-src 'self'"), '请先构建最新 Web 原型')
+assert.ok(html.includes("connect-src 'self'"), '请先构建正式 Web 界面')
 const origin = 'http://127.0.0.1:50123'
-const key = 'x'.repeat(43)
+const ticket = 'x'.repeat(43)
+const key = 'y'.repeat(43)
 const browser = await chromium.launch({
   executablePath: exe,
   headless: true,
@@ -58,6 +59,72 @@ try {
     events: [],
     robots: [],
   }
+  const v = {
+    web_start_page: '运行看板',
+    start_time: '08:00',
+    end_time: '17:30',
+    frequency_minutes: 10,
+    recovery_batch_size: 50,
+    loop_error_threshold: 5,
+    read_roster: true,
+    ai_backend: 'cli',
+    ai_api_base_url: '',
+    ai_api_model: '',
+    codex_model: 'codex',
+    ai_auto_retry: false,
+    max_auto_retries: 2,
+    retry_timeout_minutes: 45,
+    block_if_same_task_running: true,
+    block_high_risk_keywords: true,
+    block_if_evidence_insufficient: true,
+    require_recent_success: true,
+    retry_block_keywords: ['支付'],
+    loop_task_names: ['日报'],
+    retry_blacklist: [],
+  }
+  const snap = {
+    values: v,
+    revision: 'old',
+    names: ['10min_取数', '日报', '支付列表', '采购'],
+    autoLoops: ['10min_取数'],
+    models: ['codex'],
+    defaultWords: ['支付', '采购'],
+    shadowReady: false,
+    publicCloud: true,
+  }
+  const counts = {
+    total: 10,
+    success: 8,
+    failure: 2,
+    denominator: 10,
+    successRate: 80,
+    other: 0,
+    historicalFailure: 3,
+    recovered: 1,
+  }
+  const task = { ...counts, name: '日报', failureRate: 20 }
+  const current = new Date().toISOString().slice(0, 7) + '-01'
+  const trend = [{ ...counts, start: current, end: current, label: current }]
+  const stats = {
+    summary: counts,
+    today: { ...counts, date: current },
+    trends: { day: trend, month: trend, week: trend },
+    rules: {
+      exclude_loops: false,
+      retry_mode: 'attempts',
+      exclude_advanced: false,
+      stopped_as_failure: false,
+    },
+    failureDetails: { rate: [task], count: [task] },
+    rankings: { rate: [task], count: [task] },
+    availableRpas: snap.names,
+    revision: 'v',
+    excludedLoops: 0,
+    excludedAdvanced: 0,
+    invalidDates: 0,
+    incompleteChainRecords: 0,
+  }
+
   let avatar = ''
   let cliFailure = '未找到飞书 CLI，请检查本机安装。'
   let saveFails = false
@@ -74,15 +141,75 @@ try {
       return route.fulfill({ contentType: 'text/html; charset=utf-8', body: html })
     if (
       request.method() !== 'POST' ||
-      request.headers()['x-sentinel'] !== key ||
-      !['/api/feishu', '/api/robots', '/api/watch', '/api/ping'].includes(path)
+      request.headers()['x-sentinel'] !== (path === '/api/session' ? ticket : key) ||
+      ![
+        'session',
+        'feishu',
+        'robots',
+        'watch',
+        'status',
+        'overview',
+        'settings',
+        'save-settings',
+        'test-ai',
+        'stats',
+        'stats-rules',
+        'clear-stats',
+      ]
+        .map((route) => '/api/' + route)
+        .includes(path)
     ) {
       problems.push('未授权路由 ' + path)
       return route.abort()
     }
     const body = request.postDataJSON()
     calls.push({ path, body })
-    if (path === '/api/ping') return route.fulfill({ json: {} })
+    if (path === '/api/session') return route.fulfill({ json: { key } })
+    if (path === '/api/status')
+      return route.fulfill({
+        json: {
+          last: '',
+          next: '',
+          landing: '运行看板',
+          job: '',
+          serial: 0,
+          paused: false,
+          roster: true,
+          frequency: 10,
+          start: '08:00',
+          end: '17:30',
+          configured: true,
+          problem: '',
+          message: '',
+          actionProblem: '',
+          events: [],
+          backend: 'cli',
+          automatic: false,
+          cpu: 0,
+          memory: 10,
+          seconds: 15,
+        },
+      })
+    if (path === '/api/overview') return route.fulfill({ json: { rows: [], retries: [], pending: 0 } })
+    if (path === '/api/settings') return route.fulfill({ json: snap })
+    if (path === '/api/save-settings') {
+      assert.equal(body.revision, snap.revision)
+      if (body.values) snap.values = body.values
+      else snap.shadowReady = true
+      snap.revision += '-new'
+      return route.fulfill({ json: snap })
+    }
+    if (path === '/api/stats')
+      return route.fulfill({ json: { ...stats, ...body, selectedRpas: body.selected } })
+    if (path === '/api/stats-rules') {
+      assert.equal(body.revision, stats.revision)
+      stats.rules = body.rules
+      return route.fulfill({ json: { rules: body.rules } })
+    }
+    if (path === '/api/clear-stats')
+      return route.fulfill({ json: body.confirm ? { cleared: 2 } : { count: 2, version: 'cache' } })
+    if (path === '/api/test-ai') return route.fulfill({ json: { ok: true } })
+
     if (path === '/api/feishu') {
       const { month } = body
       return route.fulfill({
@@ -124,9 +251,10 @@ try {
       tracking = false
     }
   })
-  await page.goto(origin + '/#sentinel=' + key)
-  await find('.metric').first().waitFor()
+  await page.goto(origin + '/#sentinel=' + ticket)
+  await find('.avatar').waitFor()
   assert.equal(new URL(page.url()).hash, '')
+  assert.equal(requests('session').length, 1)
   assert.equal(requests('feishu').length, 0)
   avatar = await page.evaluate(() => {
     const canvas = document.createElement('canvas')
@@ -241,6 +369,89 @@ try {
       '机器人表格宽度 ' + width,
     )
   }
+  await page.setViewportSize({ width: 1154, height: 724 })
+  const field = (name) => page.getByLabel(name, { exact: true })
+  const gap = async (name) => {
+    for (const width of [1154, 390]) {
+      await page.setViewportSize({ width, height: 724 })
+      const overflow = await page.evaluate(() =>
+        ['.shell', '.desktop', 'main', '.page', '.cfg-panel', '.cfg-layout'].filter((k) => {
+          const el = document.querySelector(k)
+          return el && el.scrollWidth > el.clientWidth + 2
+        }),
+      )
+      assert.deepEqual(overflow, [], name + ' ' + width)
+    }
+    await page.setViewportSize({ width: 1154, height: 724 })
+    await page.locator('main').evaluate((el) => el.scrollTo(0, 0))
+  }
+  await nav('巡检设置')
+  await button('巡检计划').click()
+  await field('巡检频率').fill('20')
+  await gap('schedule')
+  await button('循环任务').click()
+  assert.ok(await field('10min_取数').isChecked())
+  assert.ok(await field('10min_取数').isDisabled())
+  await field('采购').check()
+  await gap('loop')
+  await button('重试保护').click()
+  assert.ok(await field('支付列表').isChecked())
+  await field('自动重试超时（预留）').fill('12')
+  await field('风险关键词').fill('采购')
+  await button('添加关键词').click()
+  assert.ok(await field('采购').isChecked())
+  await gap('protection')
+  await button('AI 分析').click()
+  await field('分析后端').selectOption('api')
+  await field('Base URL').fill('https://example.invalid/v1')
+  await field('模型名').fill('test')
+  await field('API Key').fill('fake-key')
+  await button('测试连接').click()
+  await page.locator('.cfg-pass').waitFor()
+  await gap('api')
+  await button('保存设置').click()
+  await find('.cfg-saved').waitFor()
+  assert.equal(await field('API Key').inputValue(), '')
+  const saved = requests('save-settings')[0].body
+  assert.equal(saved.values.frequency_minutes, 20)
+  assert.equal(saved.values.retry_timeout_minutes, 12)
+  assert.deepEqual(saved.values.loop_task_names, ['日报', '采购'])
+  await button('影刀连接').click()
+  await gap('credentials')
+  await field('Access Key ID').fill('fake')
+  await field('Access Key Secret').fill('pair')
+  page.on('dialog', (d) => d.accept())
+  await button('更新影刀凭据').click()
+  await find('.cfg-test h3').filter({ hasText: '已配置' }).waitFor()
+  assert.deepEqual(requests('save-settings').at(-1).body.shadow, { id: 'fake', secret: 'pair' })
+  assert.equal(await field('Access Key ID').inputValue(), '')
+  await nav('运行统计')
+  await page.locator('.st-rank button').first().waitFor()
+  await gap('stats')
+  await button('全部 RPA').click()
+  await field('日报').check()
+  await page.getByPlaceholder('搜索 RPA 名称').fill('采购')
+  await field('采购').check()
+  await button('查询 · 2').click()
+  await button('统计口径').click()
+  await field('剔除循环任务').check()
+  await button('保存并查询').click()
+  await button('统计口径').click()
+  await button('预览并清理统计缓存').click()
+  await button('确认清理统计缓存').click()
+  await button('预览并清理统计缓存').waitFor()
+  assert.deepEqual(requests('stats').at(-1).body.selected, ['日报', '采购'])
+  assert.equal(requests('stats-rules').at(-1).body.rules.exclude_loops, true)
+  assert.equal(
+    await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('fake-key')),
+    false,
+  )
+  const last = requests('clear-stats')
+  assert.equal(last.at(-1).body.version, 'cache')
+  assert.equal(last.at(-1).body.confirm, true)
+
+  console.log('巡检设置、AI 与影刀凭据遮盖、任务筛选、统计口径和缓存确认模拟通过。')
+  assert.equal(requests('session').length, 1)
   assert.deepEqual(problems, [])
   console.log('机器人名单、保存预览、取消、只读刷新、失败待核实与布局模拟通过。未使用外网或真实助手。')
 } finally {

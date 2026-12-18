@@ -40,9 +40,19 @@ if (
   throw Error('请检查随附插件名称和版本号')
 bundle.filename = 'sentinel-browser-' + bundle.version + '.zip'
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   define: { __SENTINEL_PLUGIN__: JSON.stringify(bundle) },
   plugins: [
+    {
+      name: 'sentinel-select-entry',
+      transformIndexHtml: {
+        order: 'pre',
+        handler: (html) =>
+          mode === 'live'
+            ? html.replace('./src/main.tsx', './src/live.tsx').replace('交互预览', '本机控制台')
+            : html,
+      },
+    },
     viteSingleFile(),
     {
       name: 'sentinel-portable-plugin',
@@ -51,5 +61,5 @@ export default defineConfig({
       },
     },
   ],
-  build: { emptyOutDir: false, reportCompressedSize: true },
-})
+  build: { outDir: mode === 'live' ? 'dist/live' : 'dist', emptyOutDir: false, reportCompressedSize: true },
+}))

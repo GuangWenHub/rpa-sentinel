@@ -30,7 +30,7 @@ export type FeishuModel = {
 const beijingDay = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10)
 const validMonth = (month?: string) => !!month && /^20\d{2}-(0[1-9]|1[0-2])$/.test(month)
 const fileHelp =
-  '当前为离线预览。请通过项目中的「启动本机预览.vbs」打开，再检测飞书 CLI 版本、本人头像和排班。'
+  '当前为离线预览。请通过项目中的「启动新版巡检控制台.vbs」打开，再检测飞书 CLI 版本、本人头像和排班。'
 
 function status({ connected, pending, data }: FeishuModel) {
   if (!connected) return '未连接本机服务'

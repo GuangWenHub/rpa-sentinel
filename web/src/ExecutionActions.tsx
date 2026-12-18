@@ -198,18 +198,15 @@ export function ExecutionPrompt({ model }: { model: ExecModel }) {
   const { row, action } = model.request
   const stop = action === 'stop'
   return (
-    <div className="dialogtext">
-      <b>{row.name}</b>
-      <p>
-        {row.robot} · {row.id} · {row.state}
-      </p>
-      <p>
-        {stop
-          ? '只停止这一次执行。已完成的业务操作不会撤销，请确认不会影响后续步骤。'
-          : '将以新执行 ID 独立运行，可能重复提交业务数据。原记录不会加入重试链，也不会自动标为已解决。'}
-      </p>
-      <p>仅在离线预览中模拟，不会操作影刀。</p>
-      <div className="actions">
+    <>
+      <div className="dialogtext action-summary">
+        <b>{row.name}</b>
+        <p>
+          {row.robot} · {row.id} · {row.state}
+        </p>
+        <small>{stop ? '只停止这次执行' : '使用新执行 ID，原记录保持不变'}</small>
+      </div>
+      <footer className="actions">
         <button className="btn" title="保留原状态" onClick={() => model.ask(undefined)}>
           取消
         </button>
@@ -221,7 +218,7 @@ export function ExecutionPrompt({ model }: { model: ExecModel }) {
         >
           {stop ? '确认模拟停止' : '确认模拟再次执行'}
         </button>
-      </div>
-    </div>
+      </footer>
+    </>
   )
 }

@@ -1,0 +1,333 @@
+.live-boot {
+  grid-template-columns: 1fr;
+  place-items: center;
+}
+.live-boot section {
+  padding: 32px;
+}
+.live-boot p {
+  margin: 15px 0;
+}
+.top .live-badge {
+  background: color-mix(in srgb, var(--green) 10%, var(--card));
+  color: var(--green);
+}
+.live-badge i {
+  background: currentColor;
+}
+.live .avatar img {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+}
+.live-grid {
+  display: grid;
+  align-items: center;
+  column-gap: 8px;
+  padding: 0 16px;
+  font-size: 13px;
+}
+.live-grid > * {
+  min-width: 0;
+}
+.live-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  color: var(--muted);
+  font-size: 12px;
+  height: 40px;
+  background: var(--soft);
+  border-block: 1px solid var(--line);
+}
+.live-head > span:last-child {
+  text-align: right;
+}
+.live-entry {
+  min-height: 67px;
+  border-bottom: 1px solid var(--line);
+  background: var(--card);
+}
+.live-entry:hover {
+  background: var(--tint);
+}
+.live-entry time {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.live-data {
+  overflow: hidden;
+}
+.live-records .heading {
+  margin-bottom: 16px;
+}
+.live-scroll {
+  overflow: auto;
+  max-height: min(67vh, 830px);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+.live .focuslist .live-scroll {
+  max-height: 340px;
+}
+.live .focuslist .live-grid {
+  min-width: 675px !important;
+}
+.live-data .views {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  overflow: auto;
+  white-space: nowrap;
+  padding-inline: 18px;
+  border-bottom: 1px solid var(--line);
+}
+.live-data .views button {
+  height: 47px;
+  color: var(--muted);
+  border-bottom: 2px solid transparent;
+}
+.live-data .views [aria-pressed='true'] {
+  color: var(--blue);
+  border-color: currentColor;
+}
+.live-data .views button:last-child:not([aria-pressed]) {
+  margin-left: auto;
+  font-size: 12px;
+}
+.live-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 15px 17px;
+}
+.live-filters .finder {
+  flex: 1;
+  min-width: min(210px, 100%);
+}
+.live-filters select {
+  max-width: 170px;
+}
+.live-filters label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.live-name,
+.live-brief {
+  min-width: 0;
+}
+.live-name > span,
+.live-brief,
+.live-ops,
+.live-page,
+.live-health button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.live-name .live-title,
+.live-name small,
+.live-name > b,
+.live-pl span {
+  display: block;
+  text-align: left;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  user-select: text;
+}
+.live-name .live-title {
+  font-size: 14px;
+  min-width: 0;
+  line-height: 24px;
+  color: inherit;
+  font-weight: 550;
+}
+.live-title:hover {
+  color: var(--blue);
+  text-decoration: underline;
+}
+.live-name .icon-btn {
+  flex-shrink: 0;
+  width: 20px;
+  height: 22px;
+  opacity: 0.55;
+}
+.live-name small {
+  margin-top: 3px;
+}
+.live-muted .live-name,
+.live-muted .live-brief,
+.live-muted time {
+  color: var(--muted);
+}
+.live-brief button:first-child {
+  text-align: left;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+.live-brief button:hover {
+  color: var(--blue);
+}
+.live-ops {
+  justify-content: flex-end;
+  gap: 3px;
+  white-space: nowrap;
+}
+.live-ops button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 31px;
+  padding: 0 5px;
+  font-size: 13px;
+  color: var(--blue);
+  border-radius: 6px;
+}
+.live-ops button:hover,
+.live-ops button[aria-pressed='true'] {
+  background: var(--tint);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 30%, transparent);
+}
+.live-ops .live-solve {
+  color: var(--green);
+}
+.live-ops button[title='停止当前执行'] {
+  color: var(--red);
+}
+.live-ops button:disabled {
+  color: var(--muted);
+  opacity: 0.44;
+  box-shadow: none;
+}
+.live-page {
+  padding: 10px 16px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.live-page .btn {
+  height: 30px;
+  padding-inline: 8px;
+}
+.live-empty {
+  padding: 42px 24px;
+  text-align: center;
+  color: var(--muted);
+}
+.live-context {
+  padding: 0 18px 12px;
+  font-size: 13px;
+  color: var(--blue);
+}
+.popup.live-wide {
+  width: min(690px, 96vw);
+}
+.live-detail {
+  overflow-wrap: anywhere;
+}
+.live-detail p,
+.live-detail .errorSummary,
+.live-event small {
+  white-space: pre-wrap;
+  line-height: 1.7;
+}
+.live-detail img {
+  max-width: 100%;
+  max-height: 300px;
+  border-radius: 8px;
+  cursor: zoom-in;
+}
+.live-zoom {
+  overflow: auto;
+  max-height: 75vh;
+}
+.live-dialog:has(> section > .live-zoom) {
+  width: 95vw;
+}
+.live-pl {
+  grid-template-columns: 1.35fr 82px 52px 84px 88px 116px 1fr;
+  min-width: 820px;
+}
+.live-head.live-pl > span:last-child {
+  text-align: left;
+}
+.live-kpi {
+  padding: 20px;
+}
+.live-kpi h2 {
+  margin-top: 10px;
+  font-size: 22px;
+}
+.live-health {
+  margin-top: 20px;
+  padding: 24px;
+}
+.live-health h2 {
+  margin-bottom: 12px;
+}
+.live-health button {
+  display: grid;
+  grid-template-columns: minmax(80px, 1fr) 3fr 18px;
+  width: 100%;
+  text-align: left;
+  min-height: 58px;
+  gap: 12px;
+  border-top: 1px solid var(--line);
+}
+.live-health button:hover {
+  color: var(--blue);
+}
+.live-health span {
+  color: var(--muted);
+}
+.live-event {
+  display: grid;
+  gap: 6px;
+  text-align: left;
+  padding: 16px 0;
+  overflow-wrap: anywhere;
+  width: 100%;
+  border-bottom: 1px solid var(--line);
+}
+.live-event:hover b {
+  color: var(--blue);
+}
+.live .toast {
+  max-width: min(580px, 90vw);
+  white-space: normal;
+}
+@media (max-width: 680px) {
+  .live-filters .finder {
+    flex-basis: 100%;
+  }
+  .live-health {
+    padding: 14px;
+  }
+  .live-kpi {
+    padding: 13px;
+  }
+  .live-kpi h2 {
+    font-size: 16px;
+  }
+  .live-filters select {
+    max-width: 130px;
+  }
+  .live .heading .actions {
+    gap: 5px;
+  }
+  .live .heading .btn {
+    padding-inline: 9px;
+  }
+  .top .live-badge {
+    font-size: 11px;
+  }
+}

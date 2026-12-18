@@ -69,6 +69,7 @@ export type Run = {
   loop: boolean
   advanced: boolean
   recovered: boolean
+  failureTime?: number
   problem: number
   duration: number
   streak: number
@@ -222,14 +223,11 @@ export function makeRuns(): Run[] {
 }
 // The offline fixture has no queue delay for failed runs. A live feed must use
 // the first failure timestamp recorded by the platform, never a retry's finish.
-export const failureTime = (r: Run) => r.time + r.duration * 1000
+export const failureTime = (r: Run) => r.failureTime ?? r.time + r.duration * 1000
 export function halfHour(at: number) {
   const date = new Date(at)
   return date.getHours() * 2 + (date.getMinutes() >= 30 ? 1 : 0)
 }
-export const records = makeRuns()
-// Two sample retries already in progress when the demonstration snapshot opens.
-export const sampleRetries: Retries = { [records[9].id]: '运行中', [records[20].id]: '等待调度' }
 export function initialMark(r: Run): Mark {
   return r.recovered
     ? '已解决'
