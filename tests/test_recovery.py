@@ -1,14 +1,17 @@
 import copy
 import json
+from io import StringIO
 import subprocess
 import sys
 import time
 import tempfile
 import unittest
 from pathlib import Path
+from datetime import datetime
 from unittest.mock import Mock, patch
 
-from rpa_monitor import monitor, recovery, storage, cli, yingdao
+from rpa_monitor import console_recovery, monitor, recovery, storage, cli, yingdao
+from rpa_monitor.plan_timeout import LoginExpired
 from rpa_monitor.rules import apply_handling_status
 
 
@@ -25,6 +28,92 @@ def job(uid, status="finish"):
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_console_retry_list_uses_latest_exact_child_and_preserves_original(self):
+        row = anomaly("old")
+        console = Mock()
+        console.iter_application_history.return_value = [
+            {"jobUuid": "old", "sceneInstUuid": "original", "robotClientUuid": "machine"}]
+        console.iter_instance_jobs.return_value = [{"jobUuid": "old", "retryList": [
+            {"jobUuid": "retry-new", "startTime": "2026-10-10 11:20:00"},
+            {"jobUuid": "retry-old", "startTime": "2026-10-10 11:10:00"}]}]
+        client = Mock()
+        client.query_job.return_value = job("retry-new")
+        _, stats = recovery.reconcile_console_retries([row], {}, console_recovery.ConsoleRetryLookup(console), client)
+        client.query_job.assert_called_once_with("retry-new")
+        self.assertEqual(stats["resolved"], 1)
+        self.assertEqual(row["resolution"]["association"], "console_retry")
+        self.assertEqual(row["resolution"]["retryEvidence"]["originalInstanceUuid"], "original")
+        self.assertEqual(row["job"]["status"], "error")
+        self.assertEqual(row["analysis"], {"summary": "original analysis"})
+
+    def test_followed_instance_requires_platform_link_and_unique_matching_apps(self):
+        def app(uid, instance):
+            return {"jobUuid": uid, "sceneInstUuid": instance, "robotUuid": "app"}
+        old = {"taskUuid": "original", "sourceUuid": "plan", "createTime": "2026-10-10 10:00:00"}
+        child = {"taskUuid": "new", "sourceUuid": "plan", "createTime": "2026-10-10 11:28:00"}
+        now = datetime(2026, 10, 10, 15, tzinfo=console_recovery.BEIJING)
+        for link, extra, expected in ((False, [], 0), (True, [app("ambiguous", "new")], 0), (True, [], 1)):
+            with self.subTest(link=link, extra=extra):
+                console, client = Mock(), Mock()
+                console.iter_application_history.return_value = [app("old", "original"), app("retry", "new"), *extra]
+                console.iter_task_history.side_effect = [[old], [{**child, **(
+                    {"followSceneInstUuid": "original"} if link else {})}]]
+                client.query_job.return_value = job("retry")
+                row = anomaly("old")
+                _, stats = recovery.reconcile_console_retries(
+                    [row], {}, console_recovery.ConsoleRetryLookup(console, now=now), client)
+                self.assertEqual(stats["resolved"], expected)
+                self.assertEqual(client.query_job.call_count, expected)
+                if expected:
+                    self.assertEqual(row["resolution"]["retryEvidence"]["kind"], "followed_instance")
+
+    def test_console_authorization_expired_or_wrong_app_never_resolves(self):
+        row = anomaly("old")
+        console, client = Mock(), Mock()
+        def expired(*args):
+            raise LoginExpired()
+            yield
+        console.iter_application_history.side_effect = expired
+        _, stats = recovery.reconcile_console_retries([row], {}, console_recovery.ConsoleRetryLookup(console), client)
+        self.assertEqual(stats["state"], "expired")
+        client.query_job.assert_not_called()
+        lookup = Mock()
+        lookup.find.return_value = ({"old": {"jobUuid": "retry"}}, "checked")
+        client.query_job.return_value = {**job("retry"), "robotUuid": "another-app"}
+        _, stats = recovery.reconcile_console_retries([row], {}, lookup, client)
+        self.assertEqual(stats["queryFailed"], 1)
+        self.assertFalse(row["resolved"])
+
+    def test_manual_sync_persists_console_recovery_without_rewriting_original_status(self):
+        row = anomaly("old")
+        console, client = Mock(), Mock()
+        console.iter_application_history.return_value = [
+            {"jobUuid": "old", "sceneInstUuid": "original", "robotClientUuid": "machine"}]
+        console.iter_instance_jobs.return_value = [{"jobUuid": "old", "retryList": [{"jobUuid": "retry"}]}]
+        client.query_job.side_effect = lambda uid: job(uid, "stopped" if uid == "old" else "finish")
+        with tempfile.TemporaryDirectory() as folder, patch.object(storage, "DATA_DIR", Path(folder)), \
+             patch.object(storage, "ensure_layout"), patch.object(monitor, "load_settings", return_value={}), \
+             patch.object(monitor, "YingdaoClient", return_value=client):
+            storage.write_ndjson("anomalies.ndjson", [row])
+            storage.write_json("run_records.json", [job("old", "error")])
+            result = monitor.sync_pending(console=console)
+            saved = storage.read_ndjson("anomalies.ndjson")[0]
+            self.assertEqual(saved["job"], row["job"])
+            self.assertEqual(saved["resolution"]["successJobUuid"], "retry")
+            self.assertEqual([r["jobUuid"] for r in storage.read_json("run_records.json", [])], ["old"])
+        self.assertEqual(result["recoverySync"]["resolved"], 1)
+        self.assertEqual(result["consoleRetrySync"]["resolved"], 1)
+        client.retry_job.assert_not_called()
+
+    def test_console_token_is_received_from_pipe_and_cleared_after_sync(self):
+        with patch.object(cli.sys, "stdin", StringIO("fixture-session")), \
+             patch.object(cli, "ConsoleSession") as create, \
+             patch.object(cli, "sync_pending", return_value={"ok": True}) as sync, patch.object(cli, "_print") as output:
+            self.assertEqual(cli.main(["sync", "--console-stdin"]), 0)
+        create.assert_called_once_with("fixture-session")
+        sync.assert_called_once_with(console=create.return_value)
+        create.return_value.clear.assert_called_once()
+        output.assert_called_once_with({"ok": True})
     def test_same_id_success_only_resolves_that_day_and_preserves_evidence(self):
         rows = [anomaly("day-8"), anomaly("day-9"), anomaly("day-10")]
         original = copy.deepcopy(rows[1])
@@ -317,6 +406,7 @@ class ApiValidationTests(unittest.TestCase):
         client = yingdao.YingdaoClient.__new__(yingdao.YingdaoClient)
         client.base = "https://example.invalid"
         client._token = "test-only"
+        client._refresh_at = float("inf")
         for http, payload, valid in [
             (200, {"success": True, "code": 200, "data": {"jobUuid": "a"}}, True),
             (503, {"success": True, "code": 200, "data": {}}, False),

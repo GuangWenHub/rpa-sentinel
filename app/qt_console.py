@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -13,6 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from PySide6.QtCore import QLockFile, QObject, QPoint, Qt, QThread, QTimer, QEvent, Signal, Slot
 from PySide6.QtGui import QAction, QBrush, QColor, QCursor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
@@ -55,6 +58,11 @@ from PySide6.QtWidgets import (
 from rpa_monitor.config import DATA_DIR
 from rpa_monitor.rules import task_name as normalized_task_name
 from rpa_monitor.storage import record_diagnostic
+from rpa_monitor.recovery import is_pending
+from rpa_monitor.timeout_suggestions import SECRET
+from rpa_monitor.yingdao import status_cn
+from app.statistics_page import StatisticsPage, StatisticsRulesPage
+from app.plan_timeout_page import PlanTimeoutPage
 
 
 APP_STYLE = """
@@ -172,6 +180,109 @@ def display_row(record: dict, wrapped: bool) -> dict:
     }
 
 
+_TRAY_MASK = re.compile(
+    r"""(?i)(?:authorization|(?:set-)?cookie|password|passwd|secret|token|api[ _-]?key|access[ _-]?key(?:[ _-]?id)?|口令|密码|密钥|令牌)["']?\s*[:=：].*"""
+)
+_TRAY_KINDS = {"new_error", "analysis", "ai_failed"}
+
+
+def _tray_text(value, limit=60):
+    """Sanitize before shortening. System alerts can appear on the lock screen."""
+    if not isinstance(value, str):
+        return ""
+    single = " ".join(value.replace("\x00", " ").split())
+    safe = SECRET.sub("[已遮盖]", _TRAY_MASK.sub("[已遮盖]", single))
+    return safe if len(safe) <= limit else safe[:limit - 1] + "…"
+
+
+def _scan_tray_rows(notices):
+    """Read only on the scan worker. Do not retain screenshots or whole anomaly records."""
+    wanted = {text(n.get("jobUuid")) for n in notices
+              if isinstance(n, dict) and n.get("jobUuid") and text(n.get("type")) in _TRAY_KINDS}
+    if not wanted:
+        return {}
+    rows = {}
+    try:
+        # The scanner replaces this ledger atomically. Stream it once, newest first.
+        with (DATA_DIR / "anomalies.ndjson").open(encoding="utf-8-sig") as stream:
+            for line in stream:
+                try:
+                    item = json.loads(line)
+                    job = item.get("job") or {}
+                    uid = text(job.get("jobUuid"))
+                    if uid not in wanted:
+                        continue
+                    wanted.remove(uid)
+                    latest = status_cn((item.get("latestExecution") or {}).get("status"))
+                    if (is_pending(item) and latest not in ("运行中", "等待调度", "停止中", "完成")
+                            and not (item.get("autoRetry") or {}).get("accepted")):
+                        rows[uid] = {
+                            "task": _tray_text(normalized_task_name(job), 48),
+                            "robot": _tray_text(job.get("robotClientName"), 20),
+                            "when": parse_local_time(job.get("triggerTime") or item.get("firstSeenAt")),
+                            "summary": _tray_text(job.get("issueSummary") or job.get("remark") or job.get("message")
+                                                  or (item.get("analysis") or {}).get("summary")),
+                        }
+                    if not wanted:
+                        break
+                except (ValueError, TypeError, AttributeError, OverflowError):
+                    continue
+    except (OSError, UnicodeError):
+        # Keep the original CLI notice if the optional detail lookup is unavailable.
+        return None
+    return rows
+
+
+def _tray_batch(result, seen, handling):
+    """Coalesce new-error and AI messages by execution, keeping distinct follow-up events."""
+    rows = result.get("trayRows")
+    entries, keys = {}, set()
+    for notice in result.get("notifications") or ():
+        if not isinstance(notice, dict):
+            continue
+        uid, kind = text(notice.get("jobUuid")), text(notice.get("type"))
+        if uid and kind in _TRAY_KINDS:
+            if rows is not None and uid not in rows:
+                continue  # no longer pending, filtered, being retried, or moved to the bin
+            if handling.displayed_value(uid, "pending") != "pending":
+                continue
+        row = (rows or {}).get(uid, {})
+        name = row.get("task") or _tray_text(notice.get("title"), 48) or "RPA 异常哨兵"
+        message = _tray_text(notice.get("message"))
+        key = (uid or name, kind, "" if kind == "new_error" and uid else message)
+        if key in seen or key in keys:
+            continue
+        keys.add(key)
+        group = entries.setdefault(uid or key, {"id": uid, "name": name, "parts": [], "row": row})
+        if kind == "new_error":
+            message = row.get("summary") or (message if message != "发现新的需关注异常" else "")
+            group["error"] = True
+            if message:
+                group["parts"].insert(0, message)
+        elif message:
+            if message not in group["parts"]:
+                group["parts"].append(("AI · " if kind == "analysis" else "") + message)
+    return list(entries.values()), keys
+
+
+def _tray_message(entries):
+    def description(entry, limit):
+        details = " · ".join(dict.fromkeys(entry["parts"])) or "未返回错误摘要，请查看运行记录"
+        return _tray_text(details, limit)
+
+    if len(entries) == 1:
+        entry = entries[0]
+        row = entry["row"]
+        when = row.get("when")
+        context = " · ".join(x for x in (row.get("robot"), when.strftime("%m-%d %H:%M") if when else "") if x)
+        title = ("异常 · " if entry.get("error") else "更新 · ") + entry["name"]
+        return title, "\n".join(x for x in (description(entry, 128), context) if x)
+    lines = [f'{_tray_text(entry["name"], 32)} · {description(entry, 60)}' for entry in entries[:2]]
+    if len(entries) > 2:
+        lines.append(f"另有 {len(entries) - 2} 条，点击查看")
+    return f"RPA 异常哨兵 · {len(entries)} 条更新", "\n".join(lines)
+
+
 class FilterHeader(QHeaderView):
     filter_requested = Signal(int, QPoint)
 
@@ -201,6 +312,36 @@ class FilterHeader(QHeaderView):
                 self.filter_requested.emit(column, self.viewport().mapToGlobal(event.position().toPoint()))
                 return
         super().mousePressEvent(event)
+
+
+def restart_after_process(parent_pid, command=None):
+    """Wait for this GUI to actually exit before starting its replacement."""
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.OpenProcess(0x100000, False, int(parent_pid))
+    if handle:
+        try:
+            if kernel.WaitForSingleObject(handle, 60000) != 0: return 1
+        finally: kernel.CloseHandle(handle)
+    elif ctypes.get_last_error() != 87:  # nonexistent PID means already exited
+        return 1
+    command = command or [sys.executable, str(Path(__file__).resolve())]
+    subprocess.Popen(command, cwd=str(ROOT), creationflags=subprocess.CREATE_NO_WINDOW,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 0
+
+
+def start_restart_waiter():
+    # A normally detached child still inherits the Job Object and would be
+    # killed on exit. Break away explicitly, then wait for the old GUI PID.
+    return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--restart-after", str(os.getpid())],
+        cwd=str(ROOT), creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 class WindowsProcessTree:
@@ -241,6 +382,10 @@ class WindowsProcessTree:
         try:
             limits = ExtendedLimits()
             limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if process is None:
+                # Only the explicit restart waiter may request breakaway.
+                # Ordinary workers stay in the application job as before.
+                limits.basic.flags |= 0x800  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
             if not kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
                 raise ctypes.WinError(ctypes.get_last_error())
             if not kernel.AssignProcessToJobObject(self.handle, int(process._handle) if process is not None else kernel.GetCurrentProcess()):
@@ -270,9 +415,10 @@ class CliWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, arguments: list[str]):
+    def __init__(self, arguments: list[str], stdin_payload: str | None = None):
         super().__init__()
         self.arguments = arguments
+        self.stdin_payload = stdin_payload
         self.stop_requested = threading.Event()
         self.stop_deadline = 0.0
 
@@ -300,6 +446,7 @@ class CliWorker(QObject):
                 [sys.executable, "-m", "rpa_monitor.cli", *self.arguments],
                 cwd=ROOT,
                 env=environment,
+                stdin=subprocess.PIPE if self.stdin_payload is not None else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -318,7 +465,11 @@ class CliWorker(QObject):
                         self.stop_process(process, tree)
                         cancelled = True
                     try:
-                        stdout, stderr = process.communicate(timeout=0.2 if not cancelled else 2)
+                        payload, self.stdin_payload = self.stdin_payload, None
+                        if payload is None:
+                            stdout, stderr = process.communicate(timeout=0.2 if not cancelled else 2)
+                        else:
+                            stdout, stderr = process.communicate(input=payload, timeout=0.2 if not cancelled else 2)
                         break
                     except subprocess.TimeoutExpired:
                         if cancelled:
@@ -340,6 +491,8 @@ class CliWorker(QObject):
             payload = json.loads(lines[-1])
             if process.returncode or (isinstance(payload, dict) and payload.get("ok") is False):
                 raise RuntimeError(text(payload.get("error")) or stderr.strip() or "后台操作失败")
+            if self.arguments[:1] == ["scan"] and isinstance(payload, dict) and payload.get("notifications"):
+                payload["trayRows"] = _scan_tray_rows(payload["notifications"])
             self.finished.emit(payload)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -505,8 +658,12 @@ class MainWindow(QMainWindow):
         self.resize(1480, 900)
         self.setMinimumSize(1120, 700)
         self.start_hidden = start_hidden
+        self.tray_target = self.tray_focus = ""
+        self.tray_since: datetime | None = None
+        self.tray_events: dict[tuple, None] = {}
         self.exit_requested = False
         self.force_exit_callback = None
+        self.restart_requested = False
         self.current_view = "attention"
         self.rows: list[dict] = []
         self.record_generation = 0
@@ -577,9 +734,18 @@ class MainWindow(QMainWindow):
         side.addSpacing(28)
         self.monitor_nav = self._nav_button("运行看板")
         self.settings_nav = self._nav_button("巡检设置")
+        self.statistics_nav = self._nav_button("运行统计")
+        self.statistics_rules_nav = self._nav_button("统计口径")
+        self.statistics_nav.setToolTip("查看全部本地记录的月度、周度、自定义区间成功率；支持关键词搜索、多选RPA和每日失败月历。")
+        self.statistics_rules_nav.setToolTip("设置循环任务、重试和停止统计口径，预览并清理统计结果缓存。")
         self.monitor_nav.setChecked(True)
         side.addWidget(self.monitor_nav)
         side.addWidget(self.settings_nav)
+        side.addWidget(self.statistics_nav)
+        side.addWidget(self.statistics_rules_nav)
+        self.timeout_nav = self._nav_button("计划超时建议")
+        self.timeout_nav.setToolTip("直接读取计划可自动连接 EgoLite，手动授权后可预览写入和撤回。")
+        side.addWidget(self.timeout_nav)
         side.addStretch()
         self.side_status = QLabel("● 正在初始化")
         self.side_status.setObjectName("SidebarHint")
@@ -590,11 +756,20 @@ class MainWindow(QMainWindow):
         self.exit_button = QPushButton("退出巡检")
         self.exit_button.setToolTip("停止巡检并退出程序，结束本程序的后台Python、PowerShell及子进程；本地保存最多等待5秒。")
         side.addWidget(self.exit_button)
+        self.restart_button = QPushButton("重启程序")
+        self.restart_button.setToolTip("结束当前哨兵并重新打开窗口，保留已保存设置和暂停状态；本地保存最多等待5秒。未保存的界面输入不会保存，不停止影刀业务任务。")
+        side.addWidget(self.restart_button)
         shell.addWidget(sidebar)
 
         self.pages = QStackedWidget()
         self.pages.addWidget(self._build_monitor_page())
         self.pages.addWidget(self._build_settings_page())
+        self.statistics_page = StatisticsPage(self)
+        self.statistics_rules_page = StatisticsRulesPage(self)
+        self.pages.addWidget(self.statistics_page)
+        self.pages.addWidget(self.statistics_rules_page)
+        self.timeout_page = PlanTimeoutPage(self)
+        self.pages.addWidget(self.timeout_page)
         shell.addWidget(self.pages, 1)
 
     def _nav_button(self, label: str) -> QPushButton:
@@ -678,8 +853,11 @@ class MainWindow(QMainWindow):
         self.refresh_button.setToolTip("重新读取本地记录并刷新当前列表；不会查询影刀或同步重试结果。")
         toolbar.addWidget(self.refresh_button)
         self.sync_button = QPushButton("同步")
-        self.sync_button.setToolTip("查询影刀，全量补查需关注且未标注处理方式的异常（含空值）；确认原执行或明确重试链成功后标为已解决。不受页面时间范围和每轮补查数量限制，不触发重试或AI分析。")
+        self.sync_button.setToolTip("全量补查本地待处理异常。连接影刀后，也读取控制台提供的重试关联，确认对应执行成功后标为已解决。不触发重试或AI分析。")
         toolbar.addWidget(self.sync_button)
+        self.sync_login_button = QPushButton("连接影刀")
+        self.sync_login_button.setToolTip("在影刀页插件内点「手动授权给哨兵」，供同步核对重试关联。授权仅在本次哨兵会话使用。")
+        toolbar.addWidget(self.sync_login_button)
         self.ignore_loops_button = QPushButton("循环任务无需处理")
         self.ignore_loops_button.setToolTip("将本地全部待处理循环异常一键标为无需处理，包括未加载的历史及未达关注阈值的记录；跳过已解决、已忽略和回收站记录。显示数量后确认，不删除记录、不操作影刀任务。批量操作不进入单条撤销历史。")
         toolbar.addWidget(self.ignore_loops_button)
@@ -810,8 +988,17 @@ class MainWindow(QMainWindow):
         self.loop_threshold.setRange(1, 1000)
         self.loop_threshold.setValue(5)
         self.loop_threshold.setSuffix(" 次")
-        self.loop_threshold.setToolTip("10min_、20min_ 循环任务连续异常达到此次数时开始报需关注异常（含第N次）；成功或其他非异常状态会打断计数。默认5次，保存后下一轮实际巡检生效，不调用AI或自动重试。")
+        self.loop_threshold.setToolTip("前缀识别和名单内的循环任务连续异常达到此次数时开始报需关注异常（含第N次）；成功或其他非异常状态会打断计数。默认5次，保存后下一轮实际巡检生效，不调用AI或自动重试。")
         form.addRow("循环任务连续异常告警阈值", self.loop_threshold)
+        self.loop_task_names = QTextEdit()
+        self.loop_task_names.setAcceptRichText(False)
+        self.loop_task_names.setFixedHeight(100)
+        self.loop_task_names.setPlaceholderText("每行一个完整任务名")
+        self.loop_task_names.setToolTip(
+            "每行粘贴一个完整任务名，按全名匹配。加入或删除后点击保存设置。"
+            "10min_ 和 20min_ 开头的任务始终自动识别。需关注列表在下一轮巡检后更新。"
+        )
+        form.addRow("循环任务名单", self.loop_task_names)
         content_layout.addWidget(schedule)
 
         safety = self._settings_card("AI 分析与重试安全")
@@ -840,6 +1027,11 @@ class MainWindow(QMainWindow):
         self.risk_words.setFixedHeight(80)
         safety_form.addRow("任务黑名单", self.blacklist)
         safety_form.addRow("高风险关键词", self.risk_words)
+        self.ai_backend = QComboBox()
+        self.ai_backend.addItem("本地 CLI", "cli")
+        self.ai_backend.addItem("OpenAI 兼容 API", "api")
+        self.ai_backend.setToolTip("选择分析后端。API 模式会把异常证据和可用截图发送到填写的服务地址。")
+        safety_form.addRow("AI 后端", self.ai_backend)
         codex_row = QHBoxLayout()
         self.codex_session_button = QPushButton("初始化/更换分析会话")
         self.codex_session_hint = QLabel("使用本机 Codex CLI 的专用 exec 会话")
@@ -852,6 +1044,35 @@ class MainWindow(QMainWindow):
         self.codex_model.setEditable(True)
         self.codex_model.setInsertPolicy(QComboBox.NoInsert)
         safety_form.addRow("Codex 分析模型", self.codex_model)
+        self.ai_api_base = QLineEdit()
+        self.ai_api_base.setPlaceholderText("https://服务地址/v1")
+        self.ai_api_base.setToolTip("填写服务商提供的 OpenAI 兼容 Base URL。")
+        self.ai_api_model = QLineEdit()
+        self.ai_api_model.setToolTip("填写服务商提供的模型标识。")
+        self.ai_api_key = QLineEdit()
+        self.ai_api_key.setEchoMode(QLineEdit.Password)
+        self.ai_api_key.setMaxLength(2560)
+        self.ai_api_key.setPlaceholderText("留空沿用当前地址已保存的密钥")
+        self.ai_api_key.setToolTip("API Key 保存到 Windows 凭据管理器，按 Base URL 区分。")
+        self.ai_test_button = QPushButton("测试连接")
+        self.ai_test_button.setToolTip("用当前输入发送一条简短测试消息，无业务记录或截图。测试不会保存配置。")
+        self.ai_api_fields = (
+            ("Base URL", self.ai_api_base), ("API 模型", self.ai_api_model),
+            ("API Key", self.ai_api_key), ("", self.ai_test_button),
+        )
+        for label, field in self.ai_api_fields:
+            safety_form.addRow(label, field)
+        self.ai_test_button.clicked.connect(self.test_ai_connection)
+
+        def show_backend_fields():
+            use_api = self.ai_backend.currentData() == "api"
+            safety_form.setRowVisible(codex_row, not use_api)
+            safety_form.setRowVisible(self.codex_model, not use_api)
+            for _, field in self.ai_api_fields:
+                safety_form.setRowVisible(field, use_api)
+
+        self.ai_backend.currentIndexChanged.connect(show_backend_fields)
+        show_backend_fields()
         content_layout.addWidget(safety)
 
         notice = QLabel("排期重试目前仅保留框架：不会连接 PostgreSQL，不会读取甘特图，也不会启用排期队列。")
@@ -902,6 +1123,9 @@ class MainWindow(QMainWindow):
         show = menu.addAction("打开控制台")
         pause = menu.addAction("暂停/继续巡检")
         menu.addSeparator()
+        restart_action = menu.addAction("重启程序")
+        restart_action.setToolTip(self.restart_button.toolTip())
+        restart_action.triggered.connect(self.restart_application)
         exit_action = menu.addAction("退出程序")
         show.setToolTip("显示并激活巡检控制台窗口。")
         pause.setToolTip("暂停或继续定时巡检，不退出程序。")
@@ -911,7 +1135,48 @@ class MainWindow(QMainWindow):
         exit_action.triggered.connect(self.exit_application)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda reason: self.restore_window() if reason == QSystemTrayIcon.DoubleClick else None)
+        self.tray.messageClicked.connect(self.open_tray_alert)
         self.tray.show()
+
+    def show_scan_alerts(self, result):
+        entries, keys = _tray_batch(result, self.tray_events, self.handling_updates)
+        if not entries or self.exit_requested:
+            return
+        title, body = _tray_message(entries)
+        try:
+            self.tray.showMessage(title, body, QSystemTrayIcon.Warning, 8000)
+        except (RuntimeError, OSError) as error:
+            record_diagnostic("tray-notification", error)
+            return
+        self.tray_events.update(dict.fromkeys(keys))
+        if len(self.tray_events) > 1024:
+            self.tray_events = dict.fromkeys(list(self.tray_events)[-1024:])
+        self.tray_target = next((e["id"] for e in entries if e["id"]), "")
+        self.tray_since = min((e["row"]["when"] for e in entries if e["row"].get("when")), default=None)
+
+    def open_tray_alert(self):
+        if self.exit_requested:
+            return
+        self.start_hidden = False
+        self.restore_window()
+        if not self.tray_target:
+            return
+        self.monitor_nav.click()
+        self.view_buttons["attention"].setChecked(True)
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        for column in self.column_filters:
+            self.filter_header.set_filter_active(column, False)
+        self.column_filters.clear()
+        self.record_generation += 1
+        self.current_view = "attention"
+        self.history_has_more = False
+        self.history_before = ""
+        if self.tray_since and self.tray_since < datetime.now() - timedelta(days=6):
+            self.history_before = self.tray_since.date().isoformat()
+        self.tray_focus = self.tray_target
+        self.refresh_records()
 
     def _apply_tooltips(self):
         explanations = {
@@ -960,11 +1225,16 @@ class MainWindow(QMainWindow):
     def _bind(self):
         self.monitor_nav.clicked.connect(lambda: self.pages.setCurrentIndex(0))
         self.settings_nav.clicked.connect(lambda: self.pages.setCurrentIndex(1))
+        self.statistics_nav.clicked.connect(lambda: (self.pages.setCurrentIndex(2), self.statistics_page.reload()))
+        self.statistics_rules_nav.clicked.connect(lambda: (self.pages.setCurrentIndex(3), self.statistics_rules_page.reload()))
+        self.timeout_nav.clicked.connect(lambda: (self.pages.setCurrentWidget(self.timeout_page),
+                                                  self.timeout_page.activate()))
         for key, button in self.view_buttons.items():
             button.clicked.connect(lambda checked=False, view=key: self.change_view(view))
         self.search.textChanged.connect(self.render_rows)
         self.refresh_button.clicked.connect(lambda: self.refresh_records())
         self.sync_button.clicked.connect(self.manual_sync)
+        self.sync_login_button.clicked.connect(self.connect_sync_console)
         self.ignore_loops_button.clicked.connect(self.ignore_pending_loops)
         self.scan_button.clicked.connect(self.manual_scan)
         self.recycle_button.clicked.connect(self.open_recycle)
@@ -979,14 +1249,15 @@ class MainWindow(QMainWindow):
         self.codex_session_button.clicked.connect(self.initialize_codex_session)
         self.pause_button.clicked.connect(self.toggle_pause)
         self.exit_button.clicked.connect(self.exit_application)
+        self.restart_button.clicked.connect(self.restart_application)
         QShortcut(QKeySequence.Refresh, self, activated=self.refresh_records)
 
-    def run_cli(self, arguments: list[str], on_success, label: str, on_error=None):
+    def run_cli(self, arguments: list[str], on_success, label: str, on_error=None, *, stdin_payload=None):
         if self.exit_requested and arguments[0] != "handle":
             return
         self.busy_count += 1
         thread = QThread(self)
-        worker = CliWorker(arguments)
+        worker = CliWorker(arguments) if stdin_payload is None else CliWorker(arguments, stdin_payload)
         if self.exit_requested:
             worker.request_stop(max(0, self.exit_deadline - time.monotonic()))
         worker.moveToThread(thread)
@@ -1031,12 +1302,17 @@ class MainWindow(QMainWindow):
         self.codex_model.clear()
         self.codex_model.addItems(settings.get("codex_models") or [settings.get("codex_model", "gpt-5.6-luna")])
         self.codex_model.setCurrentText(settings.get("codex_model", "gpt-5.6-luna"))
+        self.ai_backend.setCurrentIndex(max(0, self.ai_backend.findData(settings.get("ai_backend", "cli"))))
+        self.ai_api_base.setText(settings.get("ai_api_base_url", ""))
+        self.ai_api_model.setText(settings.get("ai_api_model", ""))
+        self.ai_api_key.clear()
         self.codex_session_hint.setText("专用 exec 会话 · 当前模型：" + self.codex_model.currentText())
         self.start_time.setText(text(settings.get("start_time", "08:00")))
         self.end_time.setText(text(settings.get("end_time", "17:30")))
         self.frequency.setValue(int(settings.get("frequency_minutes", 10)))
         self.recovery_batch.setValue(int(settings.get("recovery_batch_size", 50)))
         self.loop_threshold.setValue(int(settings.get("loop_error_threshold", 5)))
+        self.loop_task_names.setPlainText("\n".join(settings.get("loop_task_names", [])))
         self.roster.setChecked(bool(settings.get("read_roster", True)))
         self.auto_retry.setChecked(bool(settings.get("ai_auto_retry", False)))
         self.max_retries.setValue(int(settings.get("max_auto_retries", 2)))
@@ -1191,6 +1467,9 @@ class MainWindow(QMainWindow):
                 records = records["rows"]
             self.rows = [display_row(row, wrapped) for row in records]
             self.row_by_id = {row["job_uuid"]: row for row in self.rows}
+            if self.tray_focus and self.current_view == "attention":
+                self.restore_job_uuid, self.tray_focus = self.tray_focus, ""
+                self.restore_scroll_value = None
             self.render_rows()
         finally:
             self.finish_refresh()
@@ -1407,6 +1686,7 @@ class MainWindow(QMainWindow):
         self.screenshot.setPixmap(pixmap.scaled(360, 210, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def change_view(self, view: str):
+        self.tray_focus = ""
         self.record_generation += 1
         self.history_before = ""
         self.history_has_more = False
@@ -1458,6 +1738,10 @@ class MainWindow(QMainWindow):
 
         self.run_cli(["ignore-loops"], preview, "核对循环异常数量", failed)
 
+    def connect_sync_console(self):
+        self.timeout_nav.click()
+        self.timeout_page.connect_browser(allow_renewal=False)
+
     def manual_sync(self):
         if self.exit_requested or self.sync_in_progress or self.scan_in_progress:
             return
@@ -1465,26 +1749,60 @@ class MainWindow(QMainWindow):
         self.sync_button.setEnabled(False)
         self.sync_button.setText("同步中…")
         self.scan_button.setEnabled(False)
-        self.subtitle.setText("正在全量补查未处理的需关注异常…")
+        token = self.timeout_page.cache.get()
+        self.subtitle.setText("正在全量补查待处理异常，如有巡检正在运行会先等待…")
 
-        def complete(result):
+        def restore_buttons():
             self.sync_in_progress = False
             self.sync_button.setEnabled(True)
             self.sync_button.setText("同步")
             self.scan_button.setEnabled(True)
-            stats = result.get("recoverySync", {})
-            self.last_sync_summary = f"同步：需补查 {stats.get('eligible', 0)} 条，已解决 {stats.get('resolved', 0)} 条，查询失败 {stats.get('queryFailed', 0)} 条"
+
+        def show_result(summary):
+            self.last_sync_summary = summary
+            self.subtitle.setText(summary)
             self.sync_button.setToolTip(self.sync_button.toolTip().split("\n上次同步：")[0] + "\n上次同步：" + self.last_sync_summary)
             self.refresh_records()
 
-        def failed(message):
-            self.sync_in_progress = False
-            self.sync_button.setEnabled(True)
-            self.sync_button.setText("同步")
-            self.scan_button.setEnabled(True)
-            self.subtitle.setText("同步失败，可再次点击同步重试：" + message)
+        def complete(result):
+            restore_buttons()
+            if result.get("skipped") == "execution_sync_busy":
+                show_result("同步未开始：等待巡检超时")
+                return
+            stats = result.get("recoverySync", {})
+            summary = f"补查 {stats.get('eligible', 0)} 条，已解决 {stats.get('resolved', 0)} 条，查询失败 {stats.get('queryFailed', 0)} 条"
+            console = result.get("consoleRetrySync", {})
+            state = console.get("state")
+            if state == "not_connected":
+                summary += " · 可连接影刀补查控制台重试关联"
+            elif state:
+                summary += f" · 控制台重试关联确认解决 {console.get('resolved', 0)} 条"
+                if state == "expired":
+                    if self.timeout_page.cache.get() == token:
+                        # A board check must not cancel an independent history scan.
+                        self.timeout_page.cache.clear()
+                    summary += "，本次控制台请求未通过认证"
+                elif state in ("limited", "partial") or console.get("queryFailed"):
+                    summary += "，部分关联或执行状态未能核实"
+            terminal = result.get("terminalSync", {})
+            if terminal.get("ok") is False:
+                summary += " · 附带终态复核未完成"
+            else:
+                summary += f" · 终态复核查询 {terminal.get('queried', 0)}，状态更新 {terminal.get('changed', 0)}，失败 {terminal.get('queryFailed', 0)}，待后续批次 {terminal.get('deferred', 0)}"
+                if terminal.get("checkpointSaved") is False:
+                    summary += " · 终态复核进度暂未保存"
+            if terminal.get("diagnosticId"):
+                summary += f"（诊断编号 {terminal['diagnosticId']}）"
+            show_result(summary)
 
-        self.run_cli(["sync"], complete, "全量同步", failed)
+        def failed(message):
+            restore_buttons()
+            show_result("同步未完整完成：" + message)
+
+        if token:
+            self.run_cli(["sync", "--console-stdin"], complete, "全量同步", failed, stdin_payload=token)
+        else:
+            self.run_cli(["sync"], complete, "全量同步", failed)
 
     def manual_scan(self):
         if self.exit_requested or self.scan_in_progress or self.sync_in_progress:
@@ -1501,6 +1819,7 @@ class MainWindow(QMainWindow):
             self.last_scan_at = parse_local_time(result.get("updatedAt", "")) or datetime.now()
             self.update_schedule_labels()
             self.subtitle.setText(f"巡检完成：读取 {result.get('fetched', 0)} 条，需关注 {result.get('attention', 0)} 条")
+            self.show_scan_alerts(result)
             self.refresh_records()
             self.reset_next_due()
 
@@ -1714,7 +2033,7 @@ class MainWindow(QMainWindow):
         retry = menu.addAction("手动重试")
         menu.addSeparator()
         recycle = menu.addAction("放入回收站")
-        analyze.setToolTip("将本条异常证据交给已保存模型的Codex会话分析，不执行任务；循环任务不调用AI。")
+        analyze.setToolTip("将本条异常证据交给已保存的 AI 后端分析。循环任务不调用 AI。")
         retry.setToolTip("确认风险后向影刀提交本条任务的立即重试。")
         recycle.setToolTip("确认后从异常列表移入回收站并停止补查，可在回收站恢复。")
         chosen = menu.exec(self.table.viewport().mapToGlobal(point))
@@ -1766,9 +2085,13 @@ class MainWindow(QMainWindow):
                 "start_time": self.start_time.text(),
                 "end_time": self.end_time.text(),
                 "codex_model": self.codex_model.currentText().strip(),
+                "ai_backend": self.ai_backend.currentData(),
+                "ai_api_base_url": self.ai_api_base.text().strip(),
+                "ai_api_model": self.ai_api_model.text().strip(),
                 "frequency_minutes": self.frequency.value(),
                 "recovery_batch_size": self.recovery_batch.value(),
                 "loop_error_threshold": self.loop_threshold.value(),
+                "loop_task_names": self.loop_task_names.toPlainText().splitlines(),
                 "read_roster": self.roster.isChecked(),
                 "ai_auto_retry": self.auto_retry.isChecked(),
                 "max_auto_retries": self.max_retries.value(),
@@ -1781,16 +2104,42 @@ class MainWindow(QMainWindow):
                 "retry_block_keywords": [x.strip() for x in self.risk_words.toPlainText().splitlines() if x.strip()],
             }
         )
-        payload = json.dumps(updated, ensure_ascii=False, separators=(",", ":"))
-
         def complete(settings):
             self.settings = settings
+            if self.loop_task_names.toPlainText().splitlines() == updated["loop_task_names"]:
+                self.loop_task_names.setPlainText("\n".join(settings.get("loop_task_names", [])))
+            if self.ai_api_key.text() == entered_key:
+                self.ai_api_key.clear()
             self.codex_session_hint.setText("专用 exec 会话 · 当前模型：" + settings.get("codex_model", self.codex_model.currentText()))
             self.reset_next_due()
             self.update_side_status()
             QMessageBox.information(self, "设置", "设置已保存，新计划立即生效。")
 
-        self.run_cli(["settings-save", payload], complete, "保存设置")
+        entered_key = self.ai_api_key.text().strip()
+        if updated["ai_backend"] == "api":
+            updated.pop("codex_model", None)
+            private = json.dumps({"settings": updated, "key": entered_key}, ensure_ascii=False)
+            self.run_cli(["settings-save-private"], complete, "保存设置", stdin_payload=private)
+        else:
+            # Hidden API inputs may contain unsaved edits. Only use the saved profile.
+            for field in ("ai_api_base_url", "ai_api_model"):
+                updated[field] = self.settings.get(field, "")
+            self.run_cli(["settings-save", json.dumps(updated, ensure_ascii=False, separators=(",", ":"))], complete, "保存设置")
+
+    def test_ai_connection(self):
+        self.ai_test_button.setEnabled(False)
+        payload = json.dumps({"base": self.ai_api_base.text(), "model": self.ai_api_model.text(),
+                              "key": self.ai_api_key.text().strip()}, ensure_ascii=False)
+
+        def complete(_):
+            self.ai_test_button.setEnabled(True)
+            QMessageBox.information(self, "连接测试", "API 模型已返回文本。")
+
+        def failed(message):
+            self.ai_test_button.setEnabled(True)
+            QMessageBox.warning(self, "连接测试失败", message)
+
+        self.run_cli(["ai-api-test"], complete, "测试连接", failed, stdin_payload=payload)
 
     def initialize_codex_session(self):
         answer = QMessageBox.question(
@@ -1857,9 +2206,7 @@ class MainWindow(QMainWindow):
             self.scan_button.setEnabled(True)
             if not result.get("skipped"):
                 self.last_scan_at = parse_local_time(result.get("updatedAt", "")) or datetime.now()
-            notifications = result.get("notifications") or []
-            if notifications:
-                self.tray.showMessage("RPA 异常更新", text(notifications[0].get("message")), QSystemTrayIcon.Warning, 5000)
+            self.show_scan_alerts(result)
             self.refresh_records()
             self.reset_next_due()
 
@@ -1877,10 +2224,22 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def restart_application(self):
+        if self.exit_requested or self.restart_requested: return
+        try:
+            start_restart_waiter()
+        except Exception as error:
+            reference = record_diagnostic("gui:restart", error)
+            QMessageBox.warning(self, "重启失败", "无法启动重启程序，当前哨兵保持运行。" + ("\n诊断编号：" + reference if reference else ""))
+            return
+        self.restart_requested = True
+        self.exit_application()
+
     def exit_application(self):
         if self.exit_requested:
             return
         self.exit_requested = True
+        self.timeout_page.shutdown()
         self.details_timer.stop()
         self.update_handling_history_actions()
         self.exit_deadline = time.monotonic() + 5
@@ -1889,9 +2248,10 @@ class MainWindow(QMainWindow):
         self.refresh_requested_job_uuid = ""
         self.pause_button.setEnabled(False)
         self.exit_button.setEnabled(False)
-        self.side_status.setText("● 正在退出巡检…")
+        self.restart_button.setEnabled(False)
+        self.side_status.setText("● 正在重启程序…" if self.restart_requested else "● 正在退出巡检…")
         for _, worker, _ in tuple(self.workers):
-            local_writes = {"handle", "handle-before", "ignore-loops", "resolve", "settings-save", "recycle", "restore"}
+            local_writes = {"handle", "handle-before", "ignore-loops", "resolve", "settings-save", "settings-save-private", "recycle", "restore"}
             worker.request_stop(max(0, self.exit_deadline - time.monotonic())
                                 if worker.arguments[0] in local_writes else 0)
         self.exit_timer.start()
@@ -1900,7 +2260,7 @@ class MainWindow(QMainWindow):
     def _finish_exit_when_idle(self):
         if not self.exit_requested:
             return
-        if self.workers or self.handling_updates.has_work():
+        if self.workers or self.handling_updates.has_work() or self.timeout_page.writing:
             if time.monotonic() < self.exit_deadline:
                 return
             # A stuck callback/queue must never leave an invisible locked instance.
@@ -1919,6 +2279,7 @@ class MainWindow(QMainWindow):
             return
         event.ignore()
         self.hide()
+        self.tray_target = ""
         self.tray.showMessage("RPA Sentinel · 异常哨兵", "控制台已缩到后台，巡检仍会继续运行。", QSystemTrayIcon.Information, 2500)
 
     def showEvent(self, event):
@@ -1999,4 +2360,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--restart-after":
+        raise SystemExit(restart_after_process(int(sys.argv[2])))
     raise SystemExit(main())

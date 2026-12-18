@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "properties": {
+    "action": {"type": "string", "enum": ["adopt", "increase", "review"]},
+    "minutes": {"type": "integer"},
+    "reason": {"type": "string"}
+  },
+  "required": ["action", "minutes", "reason"],
+  "additionalProperties": false
+}

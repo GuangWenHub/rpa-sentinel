@@ -26,6 +26,10 @@ def record_diagnostic(source: str, error: BaseException) -> str:
         "frames": [{"file": Path(f.filename).name, "line": f.lineno, "function": f.name}
                    for f in traceback.extract_tb(error.__traceback__)],
     }
+    if source.startswith("plan-timeout:"):
+        code = str(getattr(error, "code", ""))
+        if code.isascii() and code.removeprefix("-").isdecimal() and len(code) <= 13:
+            entry["responseCode"] = code
     try:
         with (DATA_DIR / "operation_errors.ndjson").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -69,19 +73,34 @@ def _atomic_write_text(path: Path, text: str) -> None:
             temp_path.unlink(missing_ok=True)
 
 
-def read_json(name: str, default):
-    ensure_layout(); path = DATA_DIR / name
+def read_json(name: str, default, *, initialize=True):
+    if initialize:
+        ensure_layout()
+    path = DATA_DIR / name
     try: return json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception: return default
 
 
-def write_json(name: str, value) -> None:
-    ensure_layout(); path = DATA_DIR / name
+def write_json(name: str, value, *, initialize=True) -> None:
+    if initialize:
+        ensure_layout()
+    else:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+    path = DATA_DIR / name
+    if name == "run_records.json":
+        from .execution_history import persist_history
+        with anomaly_transaction():
+            persist_history([*read_json(name, []), *value], [*read_ndjson("anomalies.ndjson"), *read_ndjson("recycle_bin.ndjson")])
+            _atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=2))
+        return
     _atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=2))
 
 
-def read_ndjson(name: str) -> list[dict]:
-    ensure_layout(); path = DATA_DIR / name; rows: list[dict] = []
+def read_ndjson(name: str, *, initialize=True) -> list[dict]:
+    if initialize:
+        ensure_layout()
+    path = DATA_DIR / name
+    rows: list[dict] = []
     if not path.exists(): return rows
     for line in path.read_text(encoding="utf-8-sig").splitlines():
         try: rows.append(json.loads(line))
@@ -91,6 +110,14 @@ def read_ndjson(name: str) -> list[dict]:
 
 def write_ndjson(name: str, rows: Iterable[dict]) -> None:
     ensure_layout(); path = DATA_DIR / name
+    if name in ("anomalies.ndjson", "recycle_bin.ndjson"):
+        from .execution_history import persist_history
+        rows = list(rows)
+        with anomaly_transaction():
+            persist_history((), [*read_ndjson(name), *rows])
+            text = "\n".join(json.dumps(row, ensure_ascii=False) for row in rows)
+            _atomic_write_text(path, text + ("\n" if text else ""))
+        return
     text = "\n".join(json.dumps(row, ensure_ascii=False) for row in rows)
     _atomic_write_text(path, text + ("\n" if text else ""))
 
@@ -138,6 +165,45 @@ def _housekeeping() -> dict:
 
 _state_lock = threading.RLock()
 _lock_depth = threading.local()
+_operation_depth = threading.local()
+
+
+@contextmanager
+def operation_lock(name: str, *, wait_seconds: float = 0):
+    """Cross-process lease with bounded, opt-in waiting."""
+    if name not in {"execution_sync", "plan_timeout_batches"}: raise ValueError("Unknown operation lock")
+    held = getattr(_operation_depth, "held", frozenset())
+    if name in held:
+        yield True
+        return
+    ensure_layout()
+    with (DATA_DIR / ("." + name + ".lock")).open("a+b") as stream:
+        stream.seek(0, os.SEEK_END)
+        if not stream.tell(): stream.write(b"0"); stream.flush()
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                stream.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    yield False
+                    return
+                time.sleep(min(0.25, remaining))
+        _operation_depth.held = held | {name}
+        try: yield True
+        finally:
+            _operation_depth.held = held
+            stream.seek(0)
+            if os.name == "nt": msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else: fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 @contextmanager

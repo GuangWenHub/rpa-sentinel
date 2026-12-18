@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import subprocess
 from datetime import date
 from .config import env
@@ -12,7 +13,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 def workday(day: date) -> tuple[bool | None, str]:
     cache = read_json("roster_cache.json", {})
     if cache.get("date") == day.isoformat(): return cache.get("workday"), "cached_roster"
-    script = env("LARK_CLI_PS1", r"C:\Users\GA-XFKJ\AppData\Roaming\npm\lark-cli.ps1")
+    script = env("LARK_CLI_PS1") or str(Path.home() / "AppData/Roaming/npm/lark-cli.ps1")
     calendar = env("YINGDAO_ROSTER_CALENDAR_ID")
     if not calendar: return None, "missing_roster_calendar_id"
     command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "calendar", "+agenda", "--as", "user", "--calendar-id", calendar, "--start", day.isoformat(), "--end", day.isoformat(), "--format", "json"]

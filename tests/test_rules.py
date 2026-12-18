@@ -96,10 +96,10 @@ class RuleTests(unittest.TestCase):
 
     def test_advanced_api_job_uses_robot_name(self):
         job = normalize_job({
-            "jobUuid": "59300e0f-0e65-4203-8bb9-ac589a2fd3e2",
-            "robotName": "每两周_天猫部_自制短视频数据拉取",
+            "jobUuid": "00000000-0000-4000-8000-000000000001",
+            "robotName": "每两周_示例组_应用数据拉取",
         })
-        self.assertEqual(task_name(job), "每两周_天猫部_自制短视频数据拉取")
+        self.assertEqual(task_name(job), "每两周_示例组_应用数据拉取")
         self.assertTrue(job["isAdvancedTask"])
         self.assertEqual(job["taskTypeCn"], "高级任务")
 

@@ -6,8 +6,8 @@ from .config import recovery_batch_size
 SUCCESS_STATUSES = {"finish", "finished", "success", "completed"}
 
 
-def is_pending(record: dict) -> bool:
-    return bool(record.get("needsAttention")) and not record.get("resolved") and record.get("handlingStatus") in (None, "", "pending")
+def is_pending(record: dict, *, include_unfocused: bool = False) -> bool:
+    return (include_unfocused or bool(record.get("needsAttention"))) and not record.get("resolved") and record.get("handlingStatus") in (None, "", "pending")
 
 
 def handling_version(record: dict) -> tuple:
@@ -45,7 +45,8 @@ def _occurrence_key(record: dict) -> tuple:
 def recovery_batch(anomalies: list[dict], queue: dict, full: bool = False, batch_size: int = 50) -> tuple[list[dict], int]:
     """Freeze each newest-first cycle so new anomalies cannot starve older ones."""
     limit = recovery_batch_size(batch_size)
-    pending = sorted((r for r in anomalies if is_pending(r) and r.get("job", {}).get("jobUuid")), key=_occurrence_key, reverse=True)
+    pending = sorted((r for r in anomalies if is_pending(r, include_unfocused=full)
+                      and r.get("job", {}).get("jobUuid")), key=_occurrence_key, reverse=True)
     if full or len(pending) <= limit:
         queue["remaining"] = []
         return pending, len(pending)
@@ -99,6 +100,42 @@ def reconcile_pending(anomalies: list[dict], incoming: list[dict], chains: dict,
                                           "successJobUuid": target, "completedAt": job.get("endTime", ""),
                                           "confirmedAt": checked_at}})
             stats["resolved"] += 1
+    return observations, stats
+
+
+def reconcile_console_retries(anomalies, chains, lookup, client):
+    """Require explicit console lineage and confirm the exact child via OpenAPI."""
+    pending = {row["job"]["jobUuid"]: row for row in anomalies
+               if is_pending(row, include_unfocused=True) and row.get("job", {}).get("jobUuid")
+               and retry_target(str(row["job"]["jobUuid"]), chains)[0] == str(row["job"]["jobUuid"])}
+    links, state = lookup.find(row["job"] for row in pending.values())
+    observations = []
+    stats = {"state": state, "eligible": len(pending), "linked": len(links), "resolved": 0,
+             "queryFailed": 0}
+    for uid, evidence in links.items():
+        record = pending[uid]
+        retry_id = evidence["jobUuid"]
+        try:
+            job = client.query_job(retry_id)
+            if (job.get("jobUuid") != retry_id or not job.get("status")
+                    or job.get("robotUuid") != record["job"].get("robotUuid")):
+                raise ValueError("Retry identity mismatch")
+        except Exception:
+            stats["queryFailed"] += 1
+            continue
+        if str(job["status"]).lower() not in SUCCESS_STATUSES or not job.get("endTime"):
+            continue
+        checked_at = datetime.now().astimezone().isoformat()
+        record.update({
+            "handlingStatus": "resolved", "resolved": True, "handlingUpdatedAt": checked_at,
+            "lastRecoveryCheckAt": checked_at, "recoveryCheckState": "checked",
+            "latestExecution": {k: job.get(k) for k in ("jobUuid", "status", "startTime", "endTime", "updateTime")},
+            "resolution": {"source": "manual_sync", "reason": "控制台重试关联及成功结果已核对",
+                           "association": "console_retry", "originalJobUuid": uid, "successJobUuid": retry_id,
+                           "completedAt": job["endTime"], "confirmedAt": checked_at, "retryEvidence": evidence},
+        })
+        stats["resolved"] += 1
+        observations.append(job)
     return observations, stats
 
 

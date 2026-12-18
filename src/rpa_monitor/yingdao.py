@@ -1,10 +1,19 @@
 from __future__ import annotations
 
+from http.client import IncompleteRead
 import json
-from pathlib import Path
-from urllib.request import Request, urlopen
+import re
+from time import monotonic
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, build_opener, urlopen as open_screenshot
 from .config import SCREENSHOT_DIR, env
+from .plan_timeout import BASE, NoRedirect
 from .rules import normalize_job
+
+
+urlopen = build_opener(NoRedirect).open
+TRANSIENT_HTTP = {408, 500, 502, 503, 504}
 
 
 STATUS_CN = {
@@ -21,45 +30,127 @@ def status_cn(value) -> str:
     return STATUS_CN.get(raw, str(value or "未知"))
 
 
+class OpenAPIError(RuntimeError):
+    """Keep only a numeric code and a safe description of the failure."""
+
+    def __init__(self, code, message="", retry_after=None, *, transient=False, auth=False):
+        code = str(code)
+        self.code = code if re.fullmatch(r"-?[0-9]{1,12}", code) else None
+        self.expired = not auth and (self.code == "401" or bool(re.search(
+            r"(?:token|令牌).{0,24}(?:过期|失效|无效|expired)|(?:expired|invalid).{0,16}(?:access.?token|token)",
+            str(message), re.IGNORECASE)))
+        self.limited = self.code == "429" or bool(re.search(
+            r"请求过于频繁|访问过于频繁|请求限流|too many requests|rate limit exceeded", str(message), re.IGNORECASE))
+        self.transient = transient
+        self.auth = auth
+        self.retry_after = retry_after
+        if self.limited:
+            reason = "OpenAPI 请求限流"
+        elif self.expired:
+            reason = "OpenAPI 令牌失效"
+        elif self.transient:
+            reason = "OpenAPI 网络或服务暂时不可用"
+        elif auth:
+            reason = "OpenAPI 鉴权失败"
+        else:
+            reason = "OpenAPI 请求被拒绝"
+        super().__init__(reason + (f"（错误码 {self.code}）" if self.code else ""))
+
+
+def _request_json(req: Request, timeout: int, *, auth=False) -> dict:
+    try:
+        with urlopen(req, timeout=timeout) as response:
+            status = response.getcode()
+            if status != 200:
+                raise OpenAPIError(status, transient=status in TRANSIENT_HTTP, auth=auth)
+            result = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        exc.close()
+        raise OpenAPIError(exc.code, retry_after=retry_after, transient=exc.code in TRANSIENT_HTTP, auth=auth) from None
+    except (URLError, TimeoutError, ConnectionError, IncompleteRead) as exc:
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        transient = isinstance(reason, (TimeoutError, ConnectionError, IncompleteRead))
+        raise OpenAPIError(None, transient=transient, auth=auth) from None
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise RuntimeError("OpenAPI 响应格式异常") from None
+    if not isinstance(result, dict):
+        raise RuntimeError("OpenAPI 响应格式异常")
+    if result.get("success") is not True or str(result.get("code")) not in ("0", "200"):
+        raise OpenAPIError(result.get("code"), result.get("message") or result.get("msg"), auth=auth)
+    return result
+
+
 class YingdaoClient:
     def __init__(self):
-        self.base = env("YINGDAO_API_BASE_URL", "https://api.yingdao.com").rstrip("/")
+        self.base = env("YINGDAO_API_BASE_URL", BASE).rstrip("/")
+        if self.base != BASE:
+            raise RuntimeError("影刀公有云 API 地址配置不正确")
         self.key_id = env("YINGDAO_ACCESS_KEY_ID")
         self.key_secret = env("YINGDAO_ACCESS_KEY_SECRET")
         if not self.key_id or not self.key_secret: raise RuntimeError(".env 缺少影刀 API 配置")
         self._token = ""
+        self._refresh_at = 0.0
 
     def _post(self, path: str, payload: dict, auth: bool = True, *, require_data: bool = True) -> dict:
         headers = {"Content-Type": "application/json"}
         if auth: headers["Authorization"] = "Bearer " + self.token()
         req = Request(self.base + path, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers)
-        with urlopen(req, timeout=45) as response:
-            if response.getcode() != 200:
-                raise RuntimeError("影刀接口 HTTP 状态异常")
-            result = json.loads(response.read().decode("utf-8"))
-        if not result.get("success") or result.get("code") not in (None, 0, 200):
-            raise RuntimeError(f"影刀接口失败 code={result.get('code')} message={result.get('message') or result.get('msg') or 'unknown'}")
+        result = _request_json(req, 45)
         if require_data and ("data" not in result or result["data"] is None):
             raise RuntimeError("影刀接口缺少有效 data")
         return result
 
     def token(self) -> str:
-        if self._token: return self._token
-        body = ("accessKeyId=" + self.key_id + "&accessKeySecret=" + self.key_secret).encode("utf-8")
+        if self._token and monotonic() < self._refresh_at:
+            return self._token
+        started = monotonic()
+        body = urlencode({"accessKeyId": self.key_id, "accessKeySecret": self.key_secret}).encode("utf-8")
         req = Request(self.base + "/oapi/token/v2/token/create", data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
-        with urlopen(req, timeout=30) as response:
-            if response.getcode() != 200:
-                raise RuntimeError("影刀鉴权 HTTP 状态异常")
-            result = json.loads(response.read().decode("utf-8"))
-        if not result.get("success") or result.get("code") not in (None, 0, 200) or not result.get("data", {}).get("accessToken"): raise RuntimeError("影刀鉴权失败")
-        self._token = result["data"]["accessToken"]; return self._token
+        data = _request_json(req, 30, auth=True).get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("accessToken"), str) or not data["accessToken"]:
+            raise RuntimeError("影刀鉴权失败")
+        try:
+            lifetime = int(data.get("expiresIn", 7200))
+        except (TypeError, ValueError, OverflowError):
+            lifetime = 7200
+        lifetime = lifetime if lifetime > 0 else 7200
+        self._refresh_at = started + max(1, lifetime - min(60, lifetime / 10))
+        self._token = data["accessToken"]
+        return self._token
 
-    def list_jobs(self, begin: str, end: str, full: bool = True, size: int = 100) -> list[dict]:
+    def _read_job_page(self, body, before_request=None, rate_wait=None):
+        path = "/oapi/dispatch/v2/job/list"
+        auth_retried = False
+        wait_attempt = 0
+        while True:
+            if before_request is not None:
+                before_request()
+            try:
+                return self._post(path, body)
+            except OpenAPIError as exc:
+                if exc.auth:
+                    raise
+                if exc.expired and not auth_retried:
+                    self._token = ""
+                    auth_retried = True
+                elif (exc.limited or exc.transient) and rate_wait is not None and wait_attempt < 2:
+                    if exc.transient:
+                        rate_wait(exc.retry_after, wait_attempt, transient=True)
+                    else:
+                        rate_wait(exc.retry_after, wait_attempt)
+                    wait_attempt += 1
+                else:
+                    raise
+
+    def list_jobs(self, begin: str, end: str, full: bool = True, size: int = 100, *,
+                  before_request=None, rate_wait=None) -> list[dict]:
+        from .execution_history import retain_failure
         cursor, by_id, seen_cursors = "", {}, set()
         self.last_list_pages = 0
         while True:
             body = {"triggerTimeBegin": begin, "triggerTimeEnd": end, "cursorDirection": "next", "cursorId": cursor, "size": max(1, min(size, 100)), "queryApi": False}
-            data = self._post("/oapi/dispatch/v2/job/list", body).get("data")
+            data = self._read_job_page(body, before_request, rate_wait).get("data")
             self.last_list_pages += 1
             if not isinstance(data, dict) or not isinstance(data.get("dataList"), list) or not isinstance(data.get("hasData"), bool):
                 raise RuntimeError("影刀分页数据格式异常，本轮查询未完成")
@@ -68,6 +159,8 @@ class YingdaoClient:
                     raise RuntimeError("影刀分页记录缺少执行 ID 或状态，本轮查询未完成")
                 job = dict(raw)
                 job["statusCn"] = status_cn(job.get("status"))
+                evidence = retain_failure(by_id.get(str(job["jobUuid"]), {}), job)
+                if evidence: job["firstFailure"] = evidence
                 by_id[str(job["jobUuid"])] = normalize_job(job)
             if not full or not data["hasData"]:
                 break
@@ -77,6 +170,36 @@ class YingdaoClient:
             seen_cursors.add(str(next_id))
             cursor = next_id
         return list(by_id.values())
+
+    def iter_task_runs(self, begin, end, before_request):
+        """Read verified pageDTO/result contract of the official task history."""
+        seen = set()
+        expected = None
+        for page in range(1, 101):
+            before_request()
+            result = self._post("/oapi/dispatch/v2/task/newest/list", {
+                "startTime": begin, "endTime": end, "page": page, "size": 100,
+            })["data"]
+            if not isinstance(result, dict):
+                raise RuntimeError("任务历史返回格式不明")
+            info, rows = result.get("pageDTO"), result.get("result")
+            if not isinstance(info, dict) or not isinstance(rows, list):
+                raise RuntimeError("任务历史返回格式不明")
+            total = info.get("total")
+            if type(total) is not int or total < 0 or info.get("page") != page or (expected is not None and total != expected):
+                raise RuntimeError("任务历史分页未能完整核对")
+            expected = total
+            for row in rows:
+                uid = row.get("taskUuid") if isinstance(row, dict) else None
+                if not uid or uid in seen:
+                    raise RuntimeError("任务历史实例 ID 缺失或重复")
+                seen.add(uid)
+                yield row
+            if len(seen) == total:
+                return
+            if not rows or len(seen) > total:
+                break
+        raise RuntimeError("任务历史未能在分页上限内完成")
 
 
     def query_job(self, job_uuid: str) -> dict:
@@ -92,5 +215,5 @@ class YingdaoClient:
         if not url: return ""
         path = SCREENSHOT_DIR / f"{job_uuid}.png"
         req = Request(url, headers={"User-Agent": "RPA-Monitor/2.0"})
-        with urlopen(req, timeout=45) as response: path.write_bytes(response.read())
+        with open_screenshot(req, timeout=45) as response: path.write_bytes(response.read())
         return str(path)

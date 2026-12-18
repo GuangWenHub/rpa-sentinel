@@ -16,6 +16,54 @@ REAL_RUN_CLI = MainWindow.run_cli
 
 
 class QtConsoleLogicTests(unittest.TestCase):
+    def test_tray_worker_projects_latest_pending_snapshot_and_hides_secrets(self):
+        from app.qt_console import _scan_tray_rows
+        import json
+
+        notices = [{"type": "new_error", "jobUuid": str(i)} for i in range(9)]
+        records = [
+            {"job": {"jobUuid": str(i), "robotName": "库存核对", "robotClientName": "bot1",
+                     "triggerTime": "2026-09-20 08:17:00", "remark": '按钮超时\n{"token":"sensitive"}'},
+             "needsAttention": True} for i in range(8)
+        ]
+        records[1]["resolved"] = True
+        records[2]["handlingStatus"] = "ignored"
+        records[3]["needsAttention"] = False
+        records[4]["autoRetry"] = {"accepted": True}
+        records[5]["latestExecution"] = {"status": "running"}
+        records[6]["latestExecution"] = {"status": "created"}
+        records[7]["job"]["issueSummary"] = "子任务未执行（已取消）"
+        with tempfile.TemporaryDirectory() as folder, patch("app.qt_console.DATA_DIR", Path(folder)):
+            self.assertIsNone(_scan_tray_rows(notices))
+            (Path(folder) / "anomalies.ndjson").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in records), encoding="utf-8-sig")
+            rows = _scan_tray_rows(notices)
+        self.assertEqual(set(rows), {"0", "7"})  # ID 8 absent from the ledger, e.g. recycled
+        self.assertNotIn("sensitive", str(rows))
+        self.assertIn("按钮超时", rows["0"]["summary"])
+        self.assertEqual(rows["0"]["task"], "库存核对")
+        self.assertEqual(rows["0"]["robot"], "bot1")
+        self.assertEqual(rows["7"]["summary"], "子任务未执行（已取消）")
+
+    def test_tray_worker_enriches_scan_only(self):
+        import json
+        process = Mock(returncode=0)
+        process.poll.return_value = 0
+        notices = [{"type": "new_error", "jobUuid": "one"}]
+        process.communicate.return_value = (json.dumps({"ok": True, "notifications": notices}), "")
+        results = []
+        with patch("app.qt_console.subprocess.Popen", return_value=process), \
+                patch("app.qt_console.WindowsProcessTree"), \
+                patch("app.qt_console._scan_tray_rows", return_value={"one": {}}) as read_snapshot:
+            for args in (["status"], ["scan", "--force"], ["scan"]):
+                worker = CliWorker(args)
+                worker.finished.connect(results.append)
+                worker.run()
+        self.assertEqual(read_snapshot.call_count, 2)
+        self.assertNotIn("trayRows", results[0])
+        self.assertEqual(results[1]["trayRows"], {"one": {}})
+        self.assertEqual(results[2], results[1])
+
     def test_next_due_advances_to_next_frequency_slot(self):
         settings = {"start_time": "08:00", "end_time": "17:30", "frequency_minutes": 10}
         self.assertEqual(
@@ -73,6 +121,41 @@ class QtConsoleLogicTests(unittest.TestCase):
 
 
 class HandlingResponseTests(unittest.TestCase):
+    def test_api_panel_masks_key_and_uses_private_input_for_test_and_save(self):
+        window = self.window
+        self.assertEqual(window.ai_backend.currentData(), "cli")
+        window.ai_backend.setCurrentIndex(window.ai_backend.findData("api"))
+        window.ai_api_base.setText("http://127.0.0.1:8080/v1")
+        window.ai_api_model.setText("fixture-model")
+        window.ai_api_key.setText("fixture-secret")
+        self.assertEqual(window.ai_api_key.echoMode(), window.ai_api_key.EchoMode.Password)
+        window.start_time.setText("08:00")
+        window.end_time.setText("17:30")
+        with patch.object(window, "run_cli") as run, patch.object(QMessageBox, "warning") as warning:
+            window.test_ai_connection()
+            self.assertEqual(run.call_args.args[0], ["ai-api-test"])
+            self.assertIn("fixture-secret", run.call_args.kwargs["stdin_payload"])
+            window.save_settings()
+            warning.assert_not_called()
+            self.assertEqual(run.call_args.args[0], ["settings-save-private"])
+            self.assertIn("fixture-secret", run.call_args.kwargs["stdin_payload"])
+
+    def test_restart_button_schedules_once_and_uses_existing_exit_flow(self):
+        with patch("app.qt_console.start_restart_waiter") as start, patch.object(self.window, "exit_application") as leave:
+            self.window.restart_button.click()
+            self.window.restart_button.click()
+        start.assert_called_once(); leave.assert_called_once()
+        self.assertTrue(self.window.restart_requested)
+        self.assertIn("暂停状态", self.window.restart_button.toolTip())
+
+    def test_restart_spawn_failure_keeps_console_running(self):
+        with patch("app.qt_console.start_restart_waiter", side_effect=OSError("unavailable")), patch("app.qt_console.record_diagnostic", return_value="test"), patch.object(QMessageBox, "warning") as warning:
+            self.window.restart_button.click()
+        warning.assert_called_once()
+        self.assertFalse(self.window.exit_requested)
+        self.assertFalse(self.window.restart_requested)
+        self.assertTrue(self.window.restart_button.isEnabled())
+
     @classmethod
     def setUpClass(cls):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -104,6 +187,87 @@ class HandlingResponseTests(unittest.TestCase):
         self.window.deleteLater()
         self.app.processEvents()
 
+    def test_tray_scheduled_and_manual_aggregate_with_same_identity(self):
+        window = self.window
+        window.tray = Mock()
+        with patch.object(window, "refresh_records"):
+            for uid, command in (("one", ["scan", "--force"]), ("two", ["scan"])):
+                if uid == "one":
+                    window.manual_scan()
+                else:
+                    window.next_due = datetime(2000, 1, 1)
+                    window.on_schedule_tick()
+                args, complete, _ = self.commands.pop()
+                self.assertEqual(args, command)
+                notice = {"type": "new_error", "jobUuid": uid, "message": "发现新的需关注异常"}
+                result = {"notifications": [notice, notice, {"type": "analysis", "jobUuid": uid,
+                           "message": "检查选择器 https://example.invalid/?token=fake"}],
+                          "trayRows": {uid: {"task": "每日_导出", "robot": "bot1",
+                                      "when": datetime(2026, 9, 20, 10, 35), "summary": "定位超时"}}}
+                complete(result)
+                window.show_scan_alerts(result)
+                window.tray.showMessage.assert_called_once()
+                title, body = window.tray.showMessage.call_args.args[:2]
+                self.assertIn("每日_导出", title)
+                for expected in ("bot1", "10:35", "定位超时", "检查选择器"):
+                    self.assertIn(expected, body)
+                self.assertNotIn("fake", body)
+                window.tray.showMessage.reset_mock()
+
+    def test_tray_batch_keeps_followup_and_other_messages(self):
+        self.window.tray = Mock()
+        self.window.show_scan_alerts({"notifications": [
+            {"jobUuid": uid, "title": uid, "message": "读取超时", "type": "new_error"}
+            for uid in ("one", "two", "three")]})
+        title, body = self.window.tray.showMessage.call_args.args[:2]
+        self.assertIn("3 条", title)
+        self.assertIn("one", body)
+        self.assertIn("two", body)
+        self.assertIn("另有 1 条", body)
+        self.window.show_scan_alerts({"notifications": [
+            {"jobUuid": "one", "title": "one", "type": "ai_failed", "message": "AI分析失败，已转人工判断"},
+            {"title": "同步提醒", "type": "other", "message": "连接未恢复"}]})
+        body = self.window.tray.showMessage.call_args.args[1]
+        self.assertIn("AI分析失败", body)
+        self.assertIn("连接未恢复", body)
+        self.window.handling_updates.enqueue("pending", "ignored")
+        self.window.show_scan_alerts({"notifications": [{"jobUuid": "pending", "type": "new_error"}]})
+        self.window.show_scan_alerts({"notifications": []})
+        self.assertEqual(self.window.tray.showMessage.call_count, 2)
+
+    def test_tray_click_opens_record_and_clears_conflicting_filters(self):
+        window = self.window
+        window.tray = Mock()
+        records = [row["raw"] for row in window.rows]
+        window.settings_nav.click()
+        window.search.setText("not-found")
+        window.apply_column_filter(2, "other")
+        window.show_scan_alerts({"notifications": [{"jobUuid": "two", "type": "new_error"}],
+                                 "trayRows": {"two": {"task": "任务", "when": datetime(2000, 1, 1)}}})
+        with patch.object(window, "restore_window") as restore:
+            window.open_tray_alert()
+        restore.assert_called_once()
+        self.assertEqual(window.pages.currentIndex(), 0)
+        args, complete, _ = self.commands.pop()
+        self.assertEqual(args[:3], ["data", "--view", "attention"])
+        self.assertIn("2000-01-01", args)
+        complete(records)
+        self.assertEqual(window.selected_row()["job_uuid"], "two")
+        self.assertEqual(window.search.text(), "")
+        self.assertEqual(window.column_filters, {})
+
+    def test_tray_failure_does_not_interrupt_scan_refresh_or_consume_notice(self):
+        self.window.tray = Mock()
+        self.window.tray.showMessage.side_effect = [RuntimeError("not available"), None]
+        result = {"notifications": [{"jobUuid": "two", "type": "new_error", "title": "任务"}]}
+        self.window.manual_scan()
+        with patch("app.qt_console.record_diagnostic") as report:
+            self.commands.pop()[1](result)
+        report.assert_called_once()
+        self.assertEqual(self.commands.pop()[0][0], "data")
+        self.window.show_scan_alerts(result)
+        self.assertEqual(self.window.tray.showMessage.call_count, 2)
+
     def test_two_clicks_save_serially_without_rebuilding_table(self):
         window = self.window
         first_controls = window.table.cellWidget(0, 7)
@@ -127,12 +291,16 @@ class HandlingResponseTests(unittest.TestCase):
 
     def test_loop_threshold_load_save_and_batch_confirm(self):
         import json
-        self.window.settings_loaded({"loop_error_threshold": 8})
+        self.window.settings_loaded({"loop_error_threshold": 8, "loop_task_names": ["原有循环任务"]})
+        self.assertEqual(self.window.loop_task_names.toPlainText(), "原有循环任务")
+        self.window.loop_task_names.append("新增循环任务")
         self.assertEqual(self.window.loop_threshold.value(), 8)
         self.window.loop_threshold.setValue(12)
         self.commands.clear()
         self.window.save_settings()
-        self.assertEqual(json.loads(self.commands[0][0][1])["loop_error_threshold"], 12)
+        saved = json.loads(self.commands[0][0][1])
+        self.assertEqual(saved["loop_error_threshold"], 12)
+        self.assertEqual(saved["loop_task_names"], ["原有循环任务", "新增循环任务"])
         self.commands.clear()
         self.window.ignore_loops_button.click()
         self.window.ignore_loops_button.click()
@@ -412,6 +580,22 @@ class HandlingResponseTests(unittest.TestCase):
         self.assertEqual(self.commands[-1][0][0], "data")
         self.assertIn("查询失败 1", self.window.sync_button.toolTip())
 
+    def test_dashboard_rejection_preserves_running_history_and_cannot_take_over_pair(self):
+        page = self.window.timeout_page
+        page.cache.set("synthetic", None)
+        page.sample_scan = scan = Mock()
+        page.active_step, page.busy = "history", True
+        with patch.object(self.window, "run_cli") as run:
+            self.window.manual_sync()
+            run.call_args.args[1]({"consoleRetrySync": {"state": "expired"}})
+        self.assertFalse(page.cache.get())
+        self.assertFalse(page.stop.is_set())
+        self.assertIs(page.sample_scan, scan)
+        with patch("app.plan_timeout_page.PlanBrowserBridge") as create:
+            self.window.connect_sync_console()
+            create.assert_not_called()
+        page.busy = False
+
     def test_sync_failure_restores_button_and_scan_cannot_overlap(self):
         self.window.manual_sync()
         self.window.manual_scan()
@@ -421,10 +605,19 @@ class HandlingResponseTests(unittest.TestCase):
         self.commands[0][2]("offline")
         self.assertTrue(self.window.sync_button.isEnabled())
         self.assertFalse(self.window.sync_in_progress)
-        self.assertIn("同步失败", self.window.subtitle.text())
+        self.assertIn("同步未完整完成", self.window.last_sync_summary)
+        self.assertEqual(self.commands[-1][0][0], "data")
         self.window.scan_in_progress = True
         self.window.manual_sync()
-        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(len(self.commands), 2)
+
+    def test_sync_refreshes_with_saved_recovery_and_checkpoint_warning(self):
+        self.window.manual_sync()
+        self.commands[0][1]({"recoverySync": {"eligible": 60, "resolved": 1, "queryFailed": 0},
+                             "terminalSync": {"checkpointSaved": False, "diagnosticId": "test-ref"}})
+        self.assertIn("已解决 1", self.window.last_sync_summary)
+        self.assertIn("test-ref", self.window.last_sync_summary)
+        self.assertEqual(self.commands[-1][0][0], "data")
 
     def test_configurable_recovery_limit_loads_and_saves(self):
         self.window.settings_loaded({"recovery_batch_size": 125})
