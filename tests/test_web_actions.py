@@ -1,0 +1,304 @@
+"""No credentials, network, on-disk production data, model or real dispatch."""
+from contextlib import closing
+from datetime import datetime
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from rpa_monitor import config, monitor, retry, storage, web_actions as actions
+from rpa_monitor.web_records import row_revision, WebRecords
+
+
+class LiveActionTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.client = Mock()
+        self.client.query_job.side_effect = lambda _: dict(self.detail)
+        self.client._post.side_effect = self.endpoint
+        self.client.retry_job.return_value = {}
+        self.clock = 1_900_000_000_000
+        self.model = Mock(return_value={"summary": "分析完成", "suggestions": ["检查条件"]})
+        for obj, key, value in (
+            (config, "DATA_DIR", self.root), (storage, "DATA_DIR", self.root),
+            (config, "AUTOMATION_DIR", self.root), (config, "SCREENSHOT_DIR", self.root / "screenshots"),
+            (config, "SETTINGS_FILE", self.root / "settings.json"),
+            (config, "ENV_FILE", self.root / ".env"),
+            (actions, "load_settings", lambda: {"loop_task_names": []}),
+            (actions, "analyze", self.model), (actions, "_now", lambda: self.clock),
+            (actions, "YingdaoClient", lambda: self.client), (retry, "YingdaoClient", lambda: self.client),
+        ):
+            p = patch.object(obj, key, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.web = actions.WebActions()
+        self.machine = {"robotClientUuid": "machine", "robotClientName": "unit", "status": "idle"}
+        self.queue = {"hasData": False, "dataList": []}
+        self.init()
+
+    def init(self, state="error"):
+        self.job = {"jobUuid": "run", "taskName": "测试流程", "status": state, "robotUuid": "app",
+                    "robotClientUuid": "machine", "robotClientName": "unit", "remark": "失败 token=private"}
+        self.detail = {**self.job, "robotParams": {"inputs": [{"name": "a", "value": "value-only", "type": "str"}]}}
+        self.record = {"job": self.job, "needsAttention": True} if state == "error" else None
+        self.save()
+
+    def save(self):
+        (self.root / "run_records.json").write_text(json.dumps([self.job]), encoding="utf-8")
+        (self.root / "anomalies.ndjson").write_text(json.dumps(self.record) if self.record else "", encoding="utf-8")
+
+    def endpoint(self, path, body, **kwargs):
+        if path.endswith("/client/query"):
+            self.assertEqual(body, {"robotClientUuid": "machine"})
+            return {"data": self.machine}
+        if path.endswith("/job/list"):
+            self.assertEqual(body["robotClientUuid"], "machine")
+            self.assertIn("waiting", body["statusList"])
+            return {"data": self.queue}
+        if path.endswith("/job/stop"):
+            self.assertEqual(body, {"jobUuid": "run"})
+            self.assertEqual(kwargs, {"require_data": False})
+            return {"success": True, "code": 200}
+        if path.endswith("/job/start"):
+            return {"data": {"jobUuid": "new-job"}}
+        self.fail(path)
+
+    def body(self, kind="retry"):
+        return {"id": "run", "revision": row_revision(self.job, self.record), "ticket": str(uuid4()),
+                "confirmed": True, "kind": kind, "state": actions.status_cn(self.job["status"]), "time": {"delay": "10"}}
+
+    def history(self):
+        return self.web.handle("schedules", {})["items"]
+
+    def test_nominal_retry_uses_original_id_even_with_missing_data(self):
+        body = self.body()
+        result = self.web.handle("action", body)
+        self.assertEqual(result["state"], "accepted")
+        self.client.retry_job.assert_called_once_with("run")
+        self.assertEqual(retry.automatic_retry_count("run"), 0)
+        self.assertEqual(retry.retry_count("run"), 1)
+        with self.assertRaises(ValueError):
+            self.web.handle("action", body)
+        with self.assertRaises(ValueError):
+            self.web.handle("action", self.body())
+        self.assertEqual(self.client.retry_job.call_count, 1)
+
+    def test_reject_stale_missing_recycled_or_unconfirmed(self):
+        for update in ({"confirmed": 1}, {"state": "已停止"}, {"id": "other"}, {"revision": ""}, {"kind": "/dispatch"},
+                       {"ticket": "bad"}, {"kind": "idle"}):
+            with self.assertRaises(ValueError):
+                self.web.handle("action", {**self.body(), **update})
+        (self.root / "recycle_bin.ndjson").write_text(json.dumps(self.record))
+        with self.assertRaises(ValueError):
+            self.web.handle("action", self.body())
+        self.assertFalse(self.client.mock_calls)
+
+    def test_live_revision_matches_table_view(self):
+        table = WebRecords()
+        for view in ("runs", "errors"):
+            row = table.handle("records", {"view": view})["rows"][0]
+            self.assertEqual(row["revision"], self.body()["revision"])
+
+    def test_remote_identity_change_and_finished_job_fail_closed(self):
+        for update in ({"jobUuid": "other"}, {"robotUuid":"other"}, {"robotClientUuid":"other"},
+                       {"status":"finish"}, {"startTime":"new"}):
+            self.client.query_job.side_effect = None
+            self.client.query_job.return_value = {**self.detail, **update}
+            self.assertEqual(self.web.handle("action", self.body())["state"], "skipped")
+        self.client.retry_job.assert_not_called()
+
+    def test_queue_survives_restart_and_skips_marked_resolved(self):
+        self.web.handle("schedule", self.body())
+        self.assertTrue(actions.reserved_for_manual(self.job))
+        self.record["handlingStatus"] = "resolved"
+        self.save()
+        self.clock += 600_000
+        self.assertEqual(actions.WebActions().tick()["state"], "skipped")
+        self.assertFalse(self.client.mock_calls)
+        self.assertFalse(actions.reserved_for_manual(self.job))
+
+    def test_pending_prevents_automatic_retry_and_duplicate_booking(self):
+        self.web.handle("schedule", self.body())
+        with self.assertRaises(ValueError):
+            self.web.handle("schedule", self.body())
+        with patch.object(monitor, "automatic_retry") as automatic, \
+                patch.object(monitor, "analyze", return_value={"allow_retry": True}):
+            monitor._analyze_pending([self.record], [], {"ai_auto_retry": True})
+            automatic.assert_not_called()
+
+    def test_schedule_release_and_cancel(self):
+        body = self.body()
+        self.web.handle("schedule", body)
+        with self.assertRaises(ValueError):
+            self.web.handle("action", self.body())
+        self.web.handle("cancel-schedule", body)
+        self.assertEqual(self.history()[0]["state"], "cancelled")
+        self.assertFalse(actions.reserved_for_manual(self.job))
+        self.clock += 600_000
+        self.assertIsNone(self.web.tick())
+        self.assertFalse(self.client.mock_calls)
+
+    def test_idle_waits_for_empty_queue_and_uses_fresh_robot_state(self):
+        self.machine["status"] = "running"
+        self.web.handle("schedule", self.body("idle"))
+        self.assertEqual(self.web.tick()["state"], "waiting")
+        self.machine["status"] = "idle"
+        for queue in ({"dataList": []}, {"dataList": [{}], "hasData":False}, {"hasData":True, "dataList":[]}):
+            self.clock += 30000
+            self.queue = queue
+            self.assertEqual(self.web.tick()["state"], "waiting")
+        self.client.retry_job.assert_not_called()
+        self.queue = {"hasData":False, "dataList":[]}
+        self.clock += 30000
+        self.assertEqual(self.web.tick()["state"], "accepted")
+        self.client.retry_job.assert_called_once_with("run")
+        self.assertIsNone(actions.WebActions().tick())
+
+    def test_overdue_or_offline_skipped_never_catch_up(self):
+        self.web.handle("schedule", self.body())
+        self.clock += 700000
+        self.assertEqual(self.web.tick()["state"], "skipped")
+        self.assertFalse(self.client.mock_calls)
+        self.web.handle("schedule", self.body())
+        self.machine["status"] = "offline"
+        self.clock += 600000
+        self.assertEqual(self.web.tick()["state"], "skipped")
+        self.machine["status"] = "idle"
+        self.assertIsNone(self.web.tick())
+        self.client.retry_job.assert_not_called()
+
+    def test_time_validation_and_absolute_retry_while_busy(self):
+        for invalid in ({"delay":"0"}, {"delay":True}, {"delay":"1.5"}, {"delay":"525601"},
+                        {"date":"2024-05-01","time":"00:00"}, {}):
+            with self.assertRaises(ValueError):
+                self.web.handle("schedule", {**self.body(), "time": invalid})
+        date, time = datetime.fromtimestamp(self.clock / 1000 + 600).strftime("%Y-%m-%d %H:%M").split()
+        self.machine["status"] = "running"
+        self.web.handle("schedule", {**self.body(), "time":{"date":date,"time":time}})
+        self.assertIsNone(self.web.tick())
+        self.clock += 600000
+        self.assertEqual(self.web.tick()["state"], "accepted")
+        self.client.retry_job.assert_called_once_with("run")
+
+    def test_timed_stop_skips_finished_then_only_stops_original(self):
+        self.init("running")
+        self.web.handle("schedule", self.body("stop"))
+        self.detail["status"] = "finish"
+        self.clock += 600000
+        self.assertEqual(self.web.tick()["state"], "skipped")
+        self.detail["status"] = "running"
+        self.web.handle("schedule", self.body("stop"))
+        self.clock += 600000
+        self.assertEqual(self.web.tick()["state"], "accepted")
+        stops = [c for c in self.client._post.call_args_list if c.args[0].endswith("/job/stop")]
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(stops[0].args[1], {"jobUuid": "run"})
+
+    def test_repeat_reuses_confirmed_input_only_without_mutating_anomaly(self):
+        body = self.body("again")
+        self.web.handle("schedule", body)
+        self.clock += 600000
+        self.assertEqual(self.web.tick()["state"], "accepted")
+        self.client._post.assert_called_with("/oapi/dispatch/v2/job/start",
+            {"accountName": "unit", "robotUuid": "app", "params": self.detail["robotParams"]["inputs"],
+             "idempotentUuid": body["ticket"]})
+        self.assertNotIn("value-only", str(self.history()))
+        self.assertNotIn("value-only".encode(), (self.root / actions._DB).read_bytes())
+        self.assertEqual(storage.read_ndjson("anomalies.ndjson"), [self.record])
+        self.client.retry_job.assert_not_called()
+
+    def test_missing_or_file_inputs_cannot_be_replayed(self):
+        for params in ({}, None, {"inputs":[{"name":"a","type":"file","value":"some-path"}]}):
+            self.detail["robotParams"] = params
+            self.assertEqual(self.web.handle("action", self.body("again"))["state"], "skipped")
+        self.assertFalse(any(c.args[0].endswith("/job/start") for c in self.client._post.call_args_list))
+
+    def test_timeout_unknown_and_crash_no_replay(self):
+        self.client.retry_job.side_effect = TimeoutError("sensitive")
+        result = self.web.handle("action", self.body())
+        self.assertEqual(result["state"], "unknown")
+        self.assertNotIn("sensitive", str(self.history()))
+        self.assertIsNone(actions.WebActions().tick())
+        with self.assertRaises(ValueError):
+            self.web.handle("action", self.body())
+        with closing(actions._connect()) as db, db:
+            db.execute("UPDATE actions SET state='sending'")
+        self.assertIsNone(actions.WebActions().tick())
+        self.assertEqual(self.history()[0]["state"], "unknown")
+        self.client.retry_job.assert_called_once()
+
+    def test_analysis_does_not_submit_or_expose_credentials(self):
+        self.assertIn("已保存", self.web.handle("analyze", self.body())["message"])
+        self.assertNotIn("private", str(self.model.call_args))
+        self.assertEqual(storage.read_ndjson("anomalies.ndjson")[0]["aiState"], "done")
+        self.assertFalse(self.client.mock_calls)
+
+    def test_loop_exclusion_and_late_ai_result(self):
+        self.job["taskName"] = "10min_unit"
+        self.save()
+        with self.assertRaises(ValueError):
+            self.web.handle("analyze", self.body())
+        self.model.assert_not_called()
+        self.init()
+
+        def intervene(*args):
+            self.record["handlingStatus"] = "ignored"
+            self.save()
+            return {"summary":"test"}
+
+        self.model.side_effect = intervene
+        with self.assertRaises(ValueError):
+            self.web.handle("analyze", self.body())
+        self.assertNotIn("analysis", storage.read_ndjson("anomalies.ndjson")[0])
+
+    def test_retry_cannot_change_identity_between_query_and_submission(self):
+        other = Mock()
+
+        def switch_identity(uid):
+            # A newly constructed client now belongs to another account.
+            retry.YingdaoClient = lambda: other
+            return dict(self.detail)
+
+        self.client.query_job.side_effect = switch_identity
+        self.assertEqual(self.web.handle("action", self.body())["state"], "accepted")
+        self.client.retry_job.assert_called_once_with("run")
+        self.assertFalse(other.mock_calls)
+
+    def create_batch(self, kind, count):
+        jobs = [dict(self.job, jobUuid=f"run-{index}") for index in range(count)]
+        records = [{"job": job, "needsAttention": True} for job in jobs]
+        (self.root / "run_records.json").write_text(json.dumps(jobs))
+        (self.root / "anomalies.ndjson").write_text("\n".join(json.dumps(r) for r in records))
+        self.client.query_job.side_effect = lambda uid: dict(self.detail, jobUuid=uid)
+        for i in range(count):
+            self.web.handle("schedule", {**self.body(kind), "id": jobs[i]["jobUuid"],
+                                        "revision": row_revision(jobs[i], records[i])})
+
+    def test_tick_bounded_batch_uses_each_ticket_once(self):
+        self.create_batch("retry", 6)
+        self.clock += 600000
+        self.web.tick()
+        self.assertEqual(self.client.retry_job.call_count, 5)
+        self.web.tick()
+        self.web.tick()
+        calls = self.client.retry_job.call_args_list
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(len({call.args[0] for call in calls}), 6)
+
+    def test_idle_retries_do_not_trust_stale_queue_on_same_machine(self):
+        self.create_batch("idle", 3)
+        self.web.tick()
+        self.assertEqual(self.client.retry_job.call_count, 1)
+        self.assertEqual(sum(i["state"] == "waiting" for i in self.history()), 2)
+        self.assertIsNone(self.web.tick())
+
+    def test_queue_yields_after_slow_request(self):
+        self.create_batch("retry", 3)
+        self.clock += 600000
+        with patch.object(actions, "monotonic", side_effect=[0, 0, 13]):
+            self.web.tick()
+        self.assertEqual(self.client.retry_job.call_count, 1)

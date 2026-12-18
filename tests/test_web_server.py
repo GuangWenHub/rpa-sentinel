@@ -4,7 +4,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from app import local_preview
+from app import web_server
 from rpa_monitor import feishu_view
 
 
@@ -13,7 +13,9 @@ class PreviewTests(unittest.TestCase):
         self.watch = Mock()
         self.watch.snapshot.return_value = {"robots": []}
         self.watch.configure.return_value = {"enabled": False}
-        self.srv = local_preview.Preview(b"connect-src 'none'", self.watch)
+        self.service = Mock()
+        self.service.closing = threading.Event()
+        self.srv = web_server.WebServer(b"connect-src 'none'", self.watch, self.service)
         threading.Thread(target=self.srv.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
@@ -59,12 +61,57 @@ class PreviewTests(unittest.TestCase):
 
     def test_cli_routes_reject_arbitrary_parameters(self):
         self.assertEqual(self.fetch("/api/feishu", {"month": "2026-12 --help"})[0], 400)
-        with patch.object(local_preview, "check_feishu", return_value={"version": "1.0.0"}) as check:
+        with patch.object(web_server, "check_feishu", return_value={"version": "1.0.0"}) as check:
             code, raw = self.fetch("/api/feishu", {"month": "2026-12", "command": "other"})
             check.assert_called_once_with("2026-12")
             self.assertEqual((code, json.loads(raw)), (200, {"version": "1.0.0"}))
         self.watch.snapshot.side_effect = OSError("private data")
-        self.assertEqual(self.fetch("/api/robots", {}), (503, b"null"))
+        with patch.object(web_server, "record_diagnostic", return_value="ref"):
+            status, text = self.fetch("/api/robots", {})
+            self.assertEqual(status, 503)
+            self.assertNotIn(b"private data", text)
+
+    def test_single_use_ticket_expires_and_only_exchanges_at_session(self):
+        with patch.object(web_server.time, "monotonic", return_value=100):
+            ticket, stale = self.srv.issue_ticket(), self.srv.issue_ticket()
+        self.assertRegex(ticket, r"^[A-Za-z0-9_-]{43}$")
+        self.assertNotEqual(ticket, self.srv.key)
+        self.assertEqual(self.fetch("/api/session", {})[0], 403)
+        header = {"X-Sentinel": ticket}
+        with patch.object(web_server.time, "monotonic", return_value=159):
+            self.assertEqual(self.fetch("/api/scan", {}, **header)[0], 403)
+            self.assertEqual(self.fetch("/api/session", {}, Origin="null", **header)[0], 403)
+            status, response = self.fetch("/api/session", {}, **header)
+            self.assertEqual((status, json.loads(response)), (200, {"key": self.srv.key}))
+            self.assertEqual(self.fetch("/api/session", {}, **header)[0], 403)
+        with patch.object(web_server.time, "monotonic", return_value=160):
+            self.assertEqual(self.fetch("/api/session", {}, **{"X-Sentinel": stale})[0], 403)
+        self.service.handle.assert_not_called()
+
+    def test_shutdown_rejects_all_new_activity_including_watch_and_authorization(self):
+        ticket = self.srv.issue_ticket()
+        self.service.closing.set()
+        for path in ("/api/feishu", "/api/action", "/api/watch", "/api/robots"):
+            self.assertEqual(self.fetch(path, {"revision": 0})[0], 503)
+        self.assertEqual(self.fetch("/api/session", {}, **{"X-Sentinel": ticket})[0], 503)
+        self.assertFalse(self.watch.mock_calls)
+        self.service.handle.assert_not_called()
+        self.assertEqual(self.srv.calls, 0)
+
+    def test_fixed_production_routes_are_private(self):
+        self.service.handle.return_value = {"total": 3}
+        for path in ["/api/status", "/api/action", "/api/scan", "/api/plans", "/api/mark"]:
+            self.assertEqual(self.fetch(path)[0], 404)
+            self.assertEqual(self.fetch(path, {}, Origin="null")[0], 403)
+            self.assertEqual(self.fetch(path, {}, **{"X-Sentinel": "bad"})[0], 403)
+        self.assertEqual(self.fetch("/api/records?query", {})[0], 404)
+        self.service.handle.assert_not_called()
+        self.assertEqual(self.fetch("/api/records", {"view": "runs"})[0], 200)
+        self.service.handle.assert_called_once_with("records", {"view": "runs"})
+        self.service.handle.side_effect = ValueError("invalid raw-input")
+        code, output = self.fetch("/api/mark", {})
+        self.assertEqual(code, 409)
+        self.assertNotIn(b"raw-input", output)
 
 
 class FeishuTests(unittest.TestCase):

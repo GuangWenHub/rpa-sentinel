@@ -67,6 +67,16 @@ class RobotWatchTests(unittest.TestCase):
         self.toast.assert_not_called()
         self.urgent.assert_not_called()
 
+    def test_new_credentials_replace_cached_client(self):
+        env = self.root / "fixture.env"
+        with patch.object(rw.config, "ENV_FILE", env):
+            self.watch.snapshot(refresh=True)
+            self.watch.snapshot(refresh=True)
+            self.assertEqual(self.api.call_count, 1)
+            env.write_text("fixture only", encoding="utf-8")
+            self.watch.snapshot(refresh=True)
+            self.assertEqual(self.api.call_count, 2)
+
     def test_stale_window_cannot_turn_monitor_back_on(self):
         self.enable(evening=True)
         old = self.watch.snapshot()

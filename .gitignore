@@ -20,10 +20,6 @@ ui_smoke.png
 build/
 dist/
 
-# 顶层旧版回退资产仅保留在本机，不进入新版仓库
-console.py
-yingdao_console_api.py
-yingdao_monitor.py
-设置影刀API环境变量.ps1
+# 本地构建和编辑器设置
 web/node_modules/
 .vscode/

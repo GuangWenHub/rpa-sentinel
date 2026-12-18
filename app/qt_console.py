@@ -61,8 +61,7 @@ from rpa_monitor.storage import record_diagnostic
 from rpa_monitor.recovery import is_pending
 from rpa_monitor.timeout_suggestions import SECRET
 from rpa_monitor.yingdao import status_cn
-from app.statistics_page import StatisticsPage, StatisticsRulesPage
-from app.plan_timeout_page import PlanTimeoutPage
+from rpa_monitor.scheduling import calculate_next_due, should_start_scheduled_scan
 
 
 APP_STYLE = """
@@ -115,35 +114,6 @@ def parse_local_time(value: str) -> datetime | None:
         return None
 
 
-def calculate_next_due(now: datetime, settings: dict) -> datetime | None:
-    if settings.get("paused"):
-        return None
-    try:
-        start_h, start_m = map(int, settings.get("start_time", "08:00").split(":"))
-        end_h, end_m = map(int, settings.get("end_time", "17:30").split(":"))
-        start = now.replace(hour=start_h, minute=start_m, second=0, microsecond=0)
-        end = now.replace(hour=end_h, minute=end_m, second=0, microsecond=0)
-        frequency = max(1, int(settings.get("frequency_minutes", 10)))
-        if now < start:
-            return start
-        if now > end:
-            return start + timedelta(days=1)
-        steps = int((now - start).total_seconds() // (frequency * 60)) + 1
-        due = start + timedelta(minutes=steps * frequency)
-        return due if due <= end else start + timedelta(days=1)
-    except (AttributeError, TypeError, ValueError):
-        return None
-
-
-def should_start_scheduled_scan(now: datetime, settings: dict, next_due: datetime | None, scan_in_progress: bool) -> bool:
-    return bool(
-        not scan_in_progress
-        and not settings.get("paused")
-        and next_due
-        and now >= next_due
-    )
-
-
 def display_row(record: dict, wrapped: bool) -> dict:
     job = record.get("job", {}) if wrapped else record
     analysis = record.get("analysis") or {} if wrapped else {}
@@ -184,6 +154,17 @@ _TRAY_MASK = re.compile(
     r"""(?i)(?:authorization|(?:set-)?cookie|password|passwd|secret|token|api[ _-]?key|access[ _-]?key(?:[ _-]?id)?|口令|密码|密钥|令牌)["']?\s*[:=：].*"""
 )
 _TRAY_KINDS = {"new_error", "analysis", "ai_failed"}
+_TRAY_RETRY = {
+    "accepted": "AI 自动重试已受理，结果待确认",
+    "suggested": "AI 建议重试，未自动执行",
+    "blocked": "AI 自动重试被规则拦截",
+    "not_retried": "AI 未自动重试",
+    "not_recommended": "AI 不建议重试，未自动执行",
+    "ai_failed": "AI 分析失败，未自动重试",
+    "failed": "AI 自动重试提交失败",
+    "unknown": "AI 自动重试状态待核实",
+}
+_TRAY_LIMIT = 3
 
 
 def _tray_text(value, limit=60):
@@ -192,7 +173,59 @@ def _tray_text(value, limit=60):
         return ""
     single = " ".join(value.replace("\x00", " ").split())
     safe = SECRET.sub("[已遮盖]", _TRAY_MASK.sub("[已遮盖]", single))
+    safe = re.sub(r"""[【{（"']*\s*\[(?:已遮盖|已脱敏)\]\s*[】}）"']*""", " ", safe).strip()
     return safe if len(safe) <= limit else safe[:limit - 1] + "…"
+
+
+def _tray_summary(value, task):
+    """Reduce a platform error to one location and one relevant clause."""
+    line = _tray_text(value, 2048)
+    if not line:
+        return ""
+    if task and task != "未命名任务":
+        # Only strip an explicit title, never digits or words embedded in the error.
+        prefix = r"^(?:任务\s*[「【“]?|[「【“])" + re.escape(task) + r"[」】”]?(?=[，,:：\s]|执行失败|运行失败|失败|$)"
+        line = re.sub(prefix, "", line).lstrip("，,:： ")
+    line = re.sub(r"^(?:任务\s*)?[「【“]?\s*[」】”]?\s*(?:执行|运行)?失败[，,：: ]*", "", line)
+    location = ""
+    match = re.search(r"在【([^】]{1,32})】中?\s*第\s*(\d+)\s*行[：:，, ]*", line)
+    if match:
+        location = f"{match[1]}第{match[2]}行，"
+        line = line[match.end():]
+    line = re.sub(r"^(?:(?:出错|错误信息|错误|异常)\s*[:：]\s*)+", "", line.strip())
+    clauses = [part.strip(" ，,。:：·") for part in re.split(r"[|｜；;。]", line)]
+    useful = [part for part in clauses if part and not re.fullmatch(
+        r"(?:已提交跳过|已提交|已完成|已跳过|成功|跳过)\s*[:：]?\s*\d+\s*(?:单|条|次|个)?", part)]
+    issue = next((part for part in useful if re.search(
+        r"(?:待处理或异常|待处理|异常|失败)\s*[:：]?\s*[1-9]\d*\s*(?:单|条|次|个)", part)), "")
+    clause = issue or next((s for s in useful if re.search(r"超时|失败|缺失|错误|找不到|未找到|异常|无法", s)), "")
+    clause = clause or next(iter(useful), "")
+    if not clause or clause in ("发现新的需关注异常", "AI分析完成", "任务失败"):
+        return ""
+    return _tray_text(location + clause, 58)
+
+
+def _tray_retry_state(item):
+    """Only a structured acknowledgement proves submission. AI prose is never evidence."""
+    retry = item.get("autoRetry")
+    analysis = item.get("analysis") or {}
+    if isinstance(retry, dict):
+        if retry.get("submission") == "failed":
+            return "failed"
+        if retry.get("accepted") is True:
+            return "accepted"
+        if retry.get("accepted") is False and retry.get("blocked_reasons"):
+            return "not_recommended" if analysis.get("allow_retry") is False else "blocked"
+        return "unknown"
+    if item.get("aiState") == "failed_waiting":
+        return "unknown" if analysis else "ai_failed"
+    if analysis.get("allow_retry") is True:
+        return "suggested"
+    if analysis.get("allow_retry") is False:
+        return "not_recommended"
+    if item.get("aiState") in ("pending", "done", "skipped_loop", "skipped_not_executed"):
+        return "not_retried"
+    return "unknown"
 
 
 def _scan_tray_rows(notices):
@@ -203,7 +236,6 @@ def _scan_tray_rows(notices):
         return {}
     rows = {}
     try:
-        # The scanner replaces this ledger atomically. Stream it once, newest first.
         with (DATA_DIR / "anomalies.ndjson").open(encoding="utf-8-sig") as stream:
             for line in stream:
                 try:
@@ -214,73 +246,98 @@ def _scan_tray_rows(notices):
                         continue
                     wanted.remove(uid)
                     latest = status_cn((item.get("latestExecution") or {}).get("status"))
-                    if (is_pending(item) and latest not in ("运行中", "等待调度", "停止中", "完成")
-                            and not (item.get("autoRetry") or {}).get("accepted")):
+                    state = _tray_retry_state(item)
+                    if (is_pending(item) and latest != "完成"
+                            and (state == "accepted" or latest not in ("运行中", "等待调度", "停止中"))):
+                        name = normalized_task_name(job)
+                        summary = job.get("issueSummary") or job.get("remark") or job.get("message")
                         rows[uid] = {
-                            "task": _tray_text(normalized_task_name(job), 48),
-                            "robot": _tray_text(job.get("robotClientName"), 20),
+                            "task": _tray_text(name, 60),
                             "when": parse_local_time(job.get("triggerTime") or item.get("firstSeenAt")),
-                            "summary": _tray_text(job.get("issueSummary") or job.get("remark") or job.get("message")
-                                                  or (item.get("analysis") or {}).get("summary")),
+                            "summary": _tray_summary(summary or (item.get("analysis") or {}).get("summary"), name),
+                            "retryState": state,
                         }
                     if not wanted:
                         break
                 except (ValueError, TypeError, AttributeError, OverflowError):
                     continue
     except (OSError, UnicodeError):
-        # Keep the original CLI notice if the optional detail lookup is unavailable.
         return None
     return rows
 
 
 def _tray_batch(result, seen, handling):
-    """Coalesce new-error and AI messages by execution, keeping distinct follow-up events."""
+    """Coalesce discovery and analysis by execution, keeping distinct follow-up events."""
     rows = result.get("trayRows")
-    entries, keys = {}, set()
+    entries = {}
     for notice in result.get("notifications") or ():
         if not isinstance(notice, dict):
             continue
         uid, kind = text(notice.get("jobUuid")), text(notice.get("type"))
-        if uid and kind in _TRAY_KINDS:
-            if rows is not None and uid not in rows:
-                continue  # no longer pending, filtered, being retried, or moved to the bin
-            if handling.displayed_value(uid, "pending") != "pending":
-                continue
-        row = (rows or {}).get(uid, {})
-        name = row.get("task") or _tray_text(notice.get("title"), 48) or "RPA 异常哨兵"
-        message = _tray_text(notice.get("message"))
-        key = (uid or name, kind, "" if kind == "new_error" and uid else message)
-        if key in seen or key in keys:
+        is_task = bool(uid and kind in _TRAY_KINDS)
+        if is_task and ((rows is not None and uid not in rows)
+                        or handling.displayed_value(uid, "pending") != "pending"):
             continue
-        keys.add(key)
-        group = entries.setdefault(uid or key, {"id": uid, "name": name, "parts": [], "row": row})
-        if kind == "new_error":
-            message = row.get("summary") or (message if message != "发现新的需关注异常" else "")
-            group["error"] = True
-            if message:
-                group["parts"].insert(0, message)
-        elif message:
-            if message not in group["parts"]:
-                group["parts"].append(("AI · " if kind == "analysis" else "") + message)
-    return list(entries.values()), keys
+        row = (rows or {}).get(uid, {})
+        name = _tray_text(row.get("task") or notice.get("title"), 60) or ("未命名任务" if is_task else "RPA 异常哨兵")
+        message = _tray_text(notice.get("message"))
+        state = text(notice.get("retryState") or row.get("retryState"))
+        if state not in _TRAY_RETRY:
+            state = "ai_failed" if kind == "ai_failed" else "unknown"
+        key = (uid, kind) if is_task and kind == "new_error" else (uid or name, kind, message, state)
+        if key in seen:
+            continue
+        entry = entries.setdefault(uid if is_task else key, {
+            "id": uid, "name": name, "when": row.get("when"), "keys": set(),
+            "summary": row.get("summary") or "", "state": state if is_task else "",
+        })
+        entry["keys"].add(key)
+        if not is_task:
+            entry["summary"] = message
+        elif kind != "new_error":
+            entry["state"] = state
+        elif not entry["summary"]:
+            entry["summary"] = _tray_summary(message, name)
+    return list(entries.values())
 
 
-def _tray_message(entries):
-    def description(entry, limit):
-        details = " · ".join(dict.fromkeys(entry["parts"])) or "未返回错误摘要，请查看运行记录"
-        return _tray_text(details, limit)
+def _tray_message(entry):
+    summary = _tray_text(entry["summary"], 58) or "未返回错误摘要，请查看运行记录"
+    lines = [summary]
+    if entry["state"]:
+        lines.append(_TRAY_RETRY[entry["state"]])
+    if entry.get("more"):
+        lines.append(f'另有 {entry["more"]} 条，请查看运行看板')
+    return entry["name"], "\n".join(lines)
 
-    if len(entries) == 1:
-        entry = entries[0]
-        row = entry["row"]
-        when = row.get("when")
-        context = " · ".join(x for x in (row.get("robot"), when.strftime("%m-%d %H:%M") if when else "") if x)
-        title = ("异常 · " if entry.get("error") else "更新 · ") + entry["name"]
-        return title, "\n".join(x for x in (description(entry, 128), context) if x)
-    lines = [f'{_tray_text(entry["name"], 32)} · {description(entry, 60)}' for entry in entries[:2]]
-    if len(entries) > 2:
-        lines.append(f"另有 {len(entries) - 2} 条，点击查看")
-    return f"RPA 异常哨兵 · {len(entries)} 条更新", "\n".join(lines)
+
+def _sentinel_icon():
+    """Match the shield and pulse used in the local console."""
+    pixmap = QPixmap(88, 88)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.scale(2, 2)
+    painter.translate(2, 0)
+    shield = QPainterPath()
+    shield.moveTo(20, 2)
+    shield.lineTo(37, 8)
+    shield.lineTo(37, 20)
+    shield.quadTo(37, 33, 20, 42)
+    shield.quadTo(3, 33, 3, 20)
+    shield.lineTo(3, 8)
+    shield.closeSubpath()
+    painter.fillPath(shield, QColor("#427bff"))
+    painter.setClipPath(shield)
+    painter.fillRect(20, 0, 20, 44, QColor("#2c5ce7"))
+    painter.setPen(QPen(QColor("white"), 3.1, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    pulse = QPainterPath()
+    pulse.moveTo(8, 21)
+    for x, y in ((14, 21), (18, 13), (22, 28), (26, 21), (32, 21)):
+        pulse.lineTo(x, y)
+    painter.drawPath(pulse)
+    painter.end()
+    return QIcon(pixmap)
 
 
 class FilterHeader(QHeaderView):
@@ -330,7 +387,7 @@ def restart_after_process(parent_pid, command=None):
         finally: kernel.CloseHandle(handle)
     elif ctypes.get_last_error() != 87:  # nonexistent PID means already exited
         return 1
-    command = command or [sys.executable, str(Path(__file__).resolve())]
+    command = command or [sys.executable, str(Path(__file__).resolve()), "--web"]
     subprocess.Popen(command, cwd=str(ROOT), creationflags=subprocess.CREATE_NO_WINDOW,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return 0
@@ -383,7 +440,7 @@ class WindowsProcessTree:
             limits = ExtendedLimits()
             limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             if process is None:
-                # Only the explicit restart waiter may request breakaway.
+                # Only the restart waiter and isolated browser launcher request breakaway.
                 # Ordinary workers stay in the application job as before.
                 limits.basic.flags |= 0x800  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
             if not kernel.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
@@ -651,7 +708,66 @@ class RecycleDialog(QDialog):
         self.restore_requested.emit(text(self.table.item(index, 0).data(Qt.UserRole)))
 
 
-class MainWindow(QMainWindow):
+class TrayMessages:
+    """Shared delivery for the resident service and the standalone desktop tools."""
+    def show_scan_alerts(self, result):
+        if self.exit_requested:
+            return
+        seen = set(self.tray_events)
+        for waiting in self.tray_queue:
+            seen.update(waiting["keys"])
+        entries = _tray_batch(result, seen, self.handling_updates)
+        if not entries:
+            return
+        # Windows exposes one current tray-click target. Pace a small, fresh
+        # selection instead of overwriting the target or replaying a whole backfill.
+        pending = {entry["id"]: entry for entry in self.tray_queue if entry["id"]}
+        for entry in entries:
+            previous = pending.pop(entry["id"], None)
+            if previous:
+                entry["keys"].update(previous["keys"])
+                entry["summary"] = entry["summary"] or previous["summary"]
+                entry["more"] = previous.get("more", 0)
+                self.tray_queue.remove(previous)
+            entry["expires"] = time.monotonic() + 30
+            self.tray_queue.append(entry)
+        if len(self.tray_queue) > _TRAY_LIMIT:
+            self.tray_queue.sort(key=lambda e: e.get("when") or datetime.min, reverse=True)
+            last = self.tray_queue[_TRAY_LIMIT - 1]
+            for omitted in self.tray_queue[_TRAY_LIMIT:]:
+                last["keys"].update(omitted["keys"])
+                last["more"] = last.get("more", 0) + 1 + omitted.get("more", 0)
+            del self.tray_queue[_TRAY_LIMIT:]
+        if not self.tray_timer.isActive():
+            self._show_next_tray_alert()
+
+    def _show_next_tray_alert(self):
+        while self.tray_queue and not self.exit_requested:
+            entry = self.tray_queue.pop(0)
+            uid = entry["id"]
+            row = self.row_by_id.get(uid, {})
+            handling = row.get("handling") or "pending"
+            if time.monotonic() > entry["expires"] or (
+                    uid and self.handling_updates.displayed_value(uid, handling) != "pending"):
+                continue
+            title, body = _tray_message(entry)
+            try:
+                self.tray.showMessage(title, body, self.windowIcon(), 8000)
+            except (RuntimeError, OSError) as error:
+                record_diagnostic("tray-notification", error)
+                continue
+            self.tray_events.update(dict.fromkeys(entry["keys"]))
+            if len(self.tray_events) > 1024:
+                self.tray_events = dict.fromkeys(list(self.tray_events)[-1024:])
+            self.tray_target, self.tray_since = uid, entry["when"]
+            self.tray_timer.start()
+            break
+
+    def _drop_tray_alert(self, uid):
+        self.tray_queue = [entry for entry in self.tray_queue if entry["id"] != uid]
+
+
+class MainWindow(QMainWindow, TrayMessages):
     def __init__(self, start_hidden: bool = False):
         super().__init__()
         self.setWindowTitle("RPA Sentinel · 异常哨兵")
@@ -661,6 +777,11 @@ class MainWindow(QMainWindow):
         self.tray_target = self.tray_focus = ""
         self.tray_since: datetime | None = None
         self.tray_events: dict[tuple, None] = {}
+        self.tray_queue: list[dict] = []
+        self.tray_timer = QTimer(self)
+        self.tray_timer.setSingleShot(True)
+        self.tray_timer.setInterval(8500)
+        self.tray_timer.timeout.connect(self._show_next_tray_alert)
         self.exit_requested = False
         self.force_exit_callback = None
         self.restart_requested = False
@@ -713,6 +834,8 @@ class MainWindow(QMainWindow):
         self.run_cli(["settings-get"], self.settings_loaded, "读取设置")
 
     def _build_ui(self):
+        from app.statistics_page import StatisticsPage, StatisticsRulesPage
+        from app.plan_timeout_page import PlanTimeoutPage
         root = QWidget()
         root.setObjectName("Root")
         self.setCentralWidget(root)
@@ -1115,7 +1238,7 @@ class MainWindow(QMainWindow):
 
     def _build_tray(self):
         self.tray = QSystemTrayIcon(self)
-        icon = self.style().standardIcon(self.style().StandardPixmap.SP_ComputerIcon)
+        icon = _sentinel_icon()
         self.setWindowIcon(icon)
         self.tray.setIcon(icon)
         self.tray.setToolTip("RPA Sentinel · 异常哨兵")
@@ -1137,22 +1260,6 @@ class MainWindow(QMainWindow):
         self.tray.activated.connect(lambda reason: self.restore_window() if reason == QSystemTrayIcon.DoubleClick else None)
         self.tray.messageClicked.connect(self.open_tray_alert)
         self.tray.show()
-
-    def show_scan_alerts(self, result):
-        entries, keys = _tray_batch(result, self.tray_events, self.handling_updates)
-        if not entries or self.exit_requested:
-            return
-        title, body = _tray_message(entries)
-        try:
-            self.tray.showMessage(title, body, QSystemTrayIcon.Warning, 8000)
-        except (RuntimeError, OSError) as error:
-            record_diagnostic("tray-notification", error)
-            return
-        self.tray_events.update(dict.fromkeys(keys))
-        if len(self.tray_events) > 1024:
-            self.tray_events = dict.fromkeys(list(self.tray_events)[-1024:])
-        self.tray_target = next((e["id"] for e in entries if e["id"]), "")
-        self.tray_since = min((e["row"]["when"] for e in entries if e["row"].get("when")), default=None)
 
     def open_tray_alert(self):
         if self.exit_requested:
@@ -1853,6 +1960,7 @@ class MainWindow(QMainWindow):
             return
 
         def complete(result):
+            self._drop_tray_alert(row["job_uuid"])
             QMessageBox.information(self, "重试已提交", "手动重试请求已受理，运行结果由后续巡检或同步确认。")
 
         self.run_cli(["retry", "--job", row["job_uuid"]], complete, "手动重试")
@@ -2050,7 +2158,12 @@ class MainWindow(QMainWindow):
             return
         if QMessageBox.question(self, "放入回收站", f"将“{row['task_name']}”放入回收站？") != QMessageBox.Yes:
             return
-        self.run_cli(["recycle", "--job", row["job_uuid"]], lambda _: self.refresh_records(), "放入回收站")
+
+        def recycled(_):
+            self._drop_tray_alert(row["job_uuid"])
+            self.refresh_records()
+
+        self.run_cli(["recycle", "--job", row["job_uuid"]], recycled, "放入回收站")
 
     def open_recycle(self):
         self.run_cli(["data", "--view", "recycle"], self.show_recycle_dialog, "读取回收站")
@@ -2239,6 +2352,8 @@ class MainWindow(QMainWindow):
         if self.exit_requested:
             return
         self.exit_requested = True
+        self.tray_timer.stop()
+        self.tray_queue.clear()
         self.timeout_page.shutdown()
         self.details_timer.stop()
         self.update_handling_history_actions()
@@ -2279,6 +2394,8 @@ class MainWindow(QMainWindow):
             return
         event.ignore()
         self.hide()
+        if self.tray_timer.isActive():
+            return
         self.tray_target = ""
         self.tray.showMessage("RPA Sentinel · 异常哨兵", "控制台已缩到后台，巡检仍会继续运行。", QSystemTrayIcon.Information, 2500)
 
@@ -2303,8 +2420,9 @@ def install_gui_exception_handler(window):
             message = "界面操作出现异常，请刷新核对处理状态。"
             if reference:
                 message += "\n诊断编号：" + reference
-            window.subtitle.setText(message.replace("\n", " · "))
-            QMessageBox.warning(window, "界面操作异常", message)
+            if hasattr(window, "subtitle"):
+                window.subtitle.setText(message.replace("\n", " · "))
+            QMessageBox.warning(window if isinstance(window, QWidget) else None, "界面操作异常", message)
         finally:
             showing = False
 
@@ -2317,9 +2435,14 @@ def main() -> int:
     app.setApplicationName("RPA Sentinel")
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(APP_STYLE)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
     instance_lock = QLockFile(str(DATA_DIR / "qt_console.lock"))
     instance_lock.setStaleLockTime(0)
     if not instance_lock.tryLock(100):
+        if "--web" in sys.argv:
+            from app.web_console import activate_existing
+            if activate_existing():
+                return 0
         QMessageBox.information(None, "RPA Sentinel", "巡检控制台已在后台运行，请从系统托盘打开。")
         return 0
     application_tree = None
@@ -2346,7 +2469,14 @@ def main() -> int:
                     ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(initializer), "-ProjectDir", str(ROOT)],
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-        window = MainWindow(start_hidden="--start-hidden" in sys.argv)
+        if "--web" in sys.argv:
+            from app.web_console import WebConsole
+            if not (ROOT / "web" / "dist" / "live" / "index.html").is_file():
+                QMessageBox.warning(None, "异常哨兵", "缺少正式页面。请在 web 目录执行 npm ci 和 npm run build。")
+                return 1
+            window = WebConsole()
+        else:
+            window = MainWindow(start_hidden="--start-hidden" in sys.argv)
         install_gui_exception_handler(window)
         window.force_exit_callback = finish_process
         window.show()
@@ -2362,4 +2492,8 @@ def main() -> int:
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--restart-after":
         raise SystemExit(restart_after_process(int(sys.argv[2])))
+    if "--desktop" not in sys.argv and "--web" not in sys.argv:
+        sys.argv.append("--web")
+    # Reuse this module when the tray lazily imports the desktop tools.
+    sys.modules.setdefault("app.qt_console", sys.modules[__name__])
     raise SystemExit(main())

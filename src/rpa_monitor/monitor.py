@@ -14,7 +14,7 @@ from .console_recovery import ConsoleRetryLookup
 from .roster import workday
 from .rules import annotate_attention, is_loop_task, normalize_job, task_name
 from .storage import anomaly_transaction, operation_lock, housekeeping, read_json, read_ndjson, record_diagnostic, write_json, write_ndjson
-from .yingdao import YingdaoClient, status_cn
+from .yingdao import OpenAPIError, YingdaoClient, status_cn
 from .execution_history import retain_failure
 from .terminal_sync import sync_terminal_states
 
@@ -199,18 +199,37 @@ def _analyze_pending(anomalies: list[dict], rows: list[dict], settings: dict) ->
             try:
                 if datetime.fromisoformat(retry_at) > now: continue
             except ValueError: pass
+        retry_started = False
         try:
             result = analyze(job, str(job.get("screenshotPath", "")))
             record.update({"aiState": "done", "analysis": result, "nextAiAttempt": ""})
-            if settings.get("ai_auto_retry", False):
+            from .web_actions import reserved_for_manual
+            if settings.get("ai_auto_retry", False) and not reserved_for_manual(job):
+                retry_started = True
                 record["autoRetry"] = automatic_retry(job, settings, rows, result)
             notices.append({"type": "analysis", "jobUuid": job.get("jobUuid"), "title": task_name(job), "message": result.get("summary", "AI分析完成")})
         except AIUnavailable as exc:
             record.update({"aiState": "failed_waiting", "aiError": str(exc), "nextAiAttempt": next_attempt_time()})
             notices.append({"type": "ai_failed", "jobUuid": job.get("jobUuid"), "title": task_name(job), "message": "AI分析失败，已转人工判断，30分钟后自动重试分析"})
         except Exception as exc:
-            record.update({"aiState": "failed_waiting", "aiError": str(exc), "nextAiAttempt": next_attempt_time()})
-            notices.append({"type": "ai_failed", "jobUuid": job.get("jobUuid"), "title": task_name(job), "message": "AI分析失败，已转人工判断"})
+            notice = {"type": "ai_failed", "jobUuid": job.get("jobUuid"), "title": task_name(job),
+                      "message": "AI分析失败，已转人工判断"}
+            if retry_started:
+                # Only a definite refusal proves submission failed. A timeout or
+                # a local save error may follow acceptance by the platform.
+                rejected = isinstance(exc, OpenAPIError) and (
+                    exc.auth or exc.expired or exc.limited or
+                    (exc.code and not exc.transient and not 500 <= int(exc.code) <= 599))
+                outcome = "failed" if rejected else "unknown"
+                # The analysis succeeded. Never turn an ambiguous submission
+                # into a new automatic attempt when the AI backoff expires.
+                record.update(aiState="done", aiError="", nextAiAttempt="",
+                              autoRetry={"submission": outcome})
+                notice.update(retryState=outcome,
+                              message="AI 自动重试提交失败" if rejected else "AI 自动重试状态待核实")
+            else:
+                record.update(aiState="failed_waiting", aiError=str(exc), nextAiAttempt=next_attempt_time())
+            notices.append(notice)
     return anomalies, notices
 
 

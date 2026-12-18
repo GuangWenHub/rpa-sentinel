@@ -31,11 +31,13 @@ def automatic_retry_count(job_uuid: str) -> int:
     return _automatic_count(chain_for(job_uuid)[1])
 
 
-def _execute(job: dict, mode: str, settings: dict) -> dict:
+def _execute(job: dict, mode: str, settings: dict, *, client: YingdaoClient | None = None) -> dict:
     root, chain = chain_for(str(job.get("jobUuid")))
     if mode == "ai_auto" and _automatic_count(chain) >= int(settings.get("max_auto_retries", 2)):
         raise RuntimeError(f"已达到最大自动重试次数 {settings.get('max_auto_retries', 2)}")
-    data = YingdaoClient().retry_job(str(job.get("jobUuid")))
+    if client is None:
+        client = YingdaoClient()
+    data = client.retry_job(str(job.get("jobUuid")))
     new_uuid = str(data.get("jobUuid") or data.get("newJobUuid") or "")
     chain["attempts"] = int(chain.get("attempts", 0)) + 1; chain["current_job_uuid"] = new_uuid or str(job.get("jobUuid"))
     chain.setdefault("history", []).append({"attempt": chain["attempts"], "mode": mode, "job_uuid": str(job.get("jobUuid")), "new_job_uuid": new_uuid, "submitted_at": datetime.now().astimezone().isoformat()})
@@ -43,7 +45,9 @@ def _execute(job: dict, mode: str, settings: dict) -> dict:
     return {"accepted": True, "root_job_uuid": root, "attempt": chain["attempts"], "new_job_uuid": new_uuid, "response": data}
 
 
-def manual_retry(job: dict, settings: dict) -> dict: return _execute(job, "manual", settings)
+def manual_retry(job: dict, settings: dict, *, client: YingdaoClient | None = None) -> dict:
+    # A caller that already checked the job can keep its verified connection.
+    return _execute(job, "manual", settings, client=client)
 
 
 def automatic_retry(job: dict, settings: dict, all_rows: list[dict], analysis: dict) -> dict:
