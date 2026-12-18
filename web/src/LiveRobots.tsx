@@ -149,7 +149,7 @@ export default function LiveRobots() {
       fail(
         saving
           ? '保存结果待核实，其他窗口可能已修改设置。请先刷新记录并重新确认。'
-          : '本机助手数据不可用。请重试，若仍失败请重新双击「启动本机预览.vbs」。',
+          : '本机助手数据不可用。请重试，若仍失败请重新双击「启动新版巡检控制台.vbs」。',
       )
     } finally {
       busy(undefined)
@@ -252,7 +252,7 @@ export default function LiveRobots() {
         </div>
         <div className="lr-info">
           <Info size={15} />
-          <span>关闭网页不会停止监测。要停止，请关闭监测并保存。双击「启动本机预览.vbs」可返回。</span>
+          <span>关闭网页不会停止监测。要停止，请关闭监测并保存。双击「启动新版巡检控制台.vbs」可返回。</span>
           <strong role="status">{pending ? '正在处理…' : notice || (dirty ? '有未保存修改' : '')}</strong>
         </div>
       </section>

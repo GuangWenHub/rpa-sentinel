@@ -1,16 +1,8 @@
 import { useState } from 'react'
-import {
-  AlertTriangle,
-  CalendarClock,
-  Clock3,
-  FastForward,
-  Inbox,
-  RotateCcw,
-  Timer,
-  Undo2,
-} from 'lucide-react'
-import { clock, day, problems, type Run } from './data'
+import { CalendarClock, Clock3, FastForward, Inbox, RotateCcw, Timer, Undo2 } from 'lucide-react'
+import { clock, problems, type Run } from './data'
 import type { ScheduleItem, ScheduleKind, MachineQueue } from './scheduledRules'
+import { TimeFields, scheduleTime, stamp, type ScheduleTime } from './scheduleTime'
 import './scheduled.css'
 
 type Props = {
@@ -20,9 +12,9 @@ type Props = {
   available: boolean
   queues: Record<string, MachineQueue>
   blocked: string
-  idleBlocked: boolean
+  retryBlocked: boolean
   close: () => void
-  add: (kind: ScheduleKind, due: number) => void
+  add: (kind: ScheduleKind, input: ScheduleTime) => void
   cancel: (id: string) => void
   advance: (minutes: number) => void
   free: (name: string) => void
@@ -32,14 +24,19 @@ const choices = {
   again: {
     title: '定时再次执行',
     icon: CalendarClock,
-    hint: '指定时间创建一次独立执行，保留原记录和处理状态。',
+    hint: '到点创建新执行 ID，保留原记录和处理状态。',
+  },
+  retry: {
+    title: '定时重试',
+    icon: Clock3,
+    hint: '到点复核原异常并沿用原执行 ID 重试。机器人忙时排队，离线时跳过。',
   },
   idle: {
     title: '空闲后重试',
     icon: RotateCcw,
     hint: '原机器人在线且没有运行中、排队或停止中的任务时，重试原异常一次。',
   },
-  stop: { title: '延时停止', icon: Timer, hint: '从确认时起计时，到点仅在本次执行仍处于运行中时停止。' },
+  stop: { title: '延时停止', icon: Timer, hint: '到点复核当前执行，仅在仍运行时请求停止。' },
 }
 const states = {
   waiting: ['待触发', 'blue'],
@@ -48,7 +45,6 @@ const states = {
   skipped: ['已跳过', 'amber'],
 }
 const minute = 60_000
-const stamp = (at: number) => day(at) + ' ' + clock(at).slice(0, 5)
 const queued = (q: MachineQueue) => q.running + q.waiting + q.stopping
 const queueText = (q?: MachineQueue) =>
   !q
@@ -64,7 +60,7 @@ function CreateSchedule({
   now,
   available,
   blocked,
-  idleBlocked,
+  retryBlocked,
   queues,
   close,
   add,
@@ -73,36 +69,15 @@ function CreateSchedule({
     row.state === '运行中'
       ? ['stop']
       : row.state === '异常'
-        ? idleBlocked
+        ? retryBlocked
           ? ['again']
-          : ['idle', 'again']
+          : ['idle', 'retry', 'again']
         : row.state === '已停止' || row.state === '完成'
           ? ['again']
           : []
   const [kind, choose] = useState<ScheduleKind>(allowed[0] ?? 'again')
-  const [date, setDate] = useState(() => day(now + 10 * minute))
-  const [time, setTime] = useState(() => clock(now + 10 * minute).slice(0, 5))
-  const [specific, setSpecific] = useState(false)
-  const [delay, setDelay] = useState('10')
-  const [confirmed, consent] = useState(false)
-  const today = day(now)
-  const next = new Date(now)
-  const tomorrow = day(next.setDate(next.getDate() + 1))
-  const custom = specific || (date !== today && date !== tomorrow)
-  const when = new Date(date + 'T' + time + ':00').getTime()
-  const validDate = Number.isFinite(when) && stamp(when) === date + ' ' + time
-  const validDelay = /^\d+$/.test(delay) && +delay >= 1 && +delay <= 525600
-  const issue =
-    kind === 'again'
-      ? !validDate
-        ? '请选择完整有效的日期和时间。'
-        : when <= now
-          ? '执行时间须晚于当前演示时间。'
-          : ''
-      : kind === 'stop' && !validDelay
-        ? '请输入 1 至 525600 的整数分钟。'
-        : ''
-  const due = kind === 'idle' ? now : kind === 'stop' ? now + Number(delay) * minute : when
+  const [input, setInput] = useState<ScheduleTime>({ delay: '10' })
+  const issue = kind === 'idle' ? '' : scheduleTime(input, now).issue
   const reason =
     blocked ||
     (!available
@@ -139,12 +114,8 @@ function CreateSchedule({
                     key={k}
                     aria-pressed={k === kind}
                     title={hint}
-                    onClick={() => {
-                      if (k !== kind) {
-                        choose(k)
-                        consent(false)
-                      }
-                    }}
+                    data-kind={k}
+                    onClick={() => choose(k)}
                   >
                     <Icon size={16} />
                     {title}
@@ -153,122 +124,22 @@ function CreateSchedule({
               })}
             </div>
             <p>{choices[kind].hint}</p>
-            {kind === 'again' ? (
-              <div className="schedule-fields">
-                <div className="schedule-days" role="group" aria-label="日期快捷选择">
-                  {[
-                    ['今天', today],
-                    ['明天', tomorrow],
-                    ['指定日期', ''],
-                  ].map(([name, at]) => (
-                    <button
-                      key={name}
-                      aria-pressed={at ? !custom && date === at : custom}
-                      title={at ? '将执行日期改为 ' + at : '按本地日历选择具体日期'}
-                      onClick={() => {
-                        setSpecific(!at)
-                        if (at) setDate(at)
-                        consent(false)
-                      }}
-                    >
-                      {name}
-                    </button>
-                  ))}
+            {kind === 'idle' ? (
+              <>
+                <div className="schedule-machine">
+                  <b>{row.robot}</b>
+                  <span>{queueText(machine)}</span>
                 </div>
-                {custom && (
-                  <label>
-                    执行日期
-                    <input
-                      type="date"
-                      aria-label="执行日期"
-                      title="本地日期，可选今天或之后的日期"
-                      min={today}
-                      value={date}
-                      onChange={(e) => {
-                        setDate(e.target.value)
-                        consent(false)
-                      }}
-                    />
-                  </label>
-                )}
-                <label>
-                  执行时间
-                  <input
-                    type="time"
-                    step="60"
-                    aria-label="执行时间"
-                    title="选择一次性执行的小时和分钟"
-                    value={time}
-                    onChange={(e) => {
-                      setTime(e.target.value)
-                      consent(false)
-                    }}
-                  />
-                </label>
-              </div>
-            ) : kind === 'stop' ? (
-              <div className="schedule-fields">
-                <label>
-                  延迟
-                  <input
-                    type="number"
-                    min="1"
-                    max="525600"
-                    step="1"
-                    aria-label="延迟分钟"
-                    title="从确认时开始等待的整数分钟数，最多 365 天"
-                    value={delay}
-                    onChange={(e) => {
-                      setDelay(e.target.value)
-                      consent(false)
-                    }}
-                  />
-                  分钟
-                </label>
-              </div>
+                <div className="schedule-target">
+                  <Clock3 size={15} />
+                  {machine?.online && !queued(machine)
+                    ? '当前已满足空闲条件，添加后可立即重试。'
+                    : '等待空闲时重新核对原异常和队列。'}
+                </div>
+              </>
             ) : (
-              <div className="schedule-machine">
-                <b>{row.robot}</b>
-                <span>{queueText(machine)}</span>
-              </div>
+              <TimeFields input={input} now={now} update={setInput} />
             )}
-            {issue ? (
-              <p className="schedule-error" role="alert">
-                {issue}
-              </p>
-            ) : (
-              <div className="schedule-target">
-                <Clock3 size={15} />
-                {kind === 'idle'
-                  ? machine?.online && !queued(machine)
-                    ? '当前已满足空闲条件，确认后可能立即重试。'
-                    : '等待空闲时重新核对原异常和队列。'
-                  : (kind === 'stop' ? '预计核对 ' : '计划执行 ') +
-                    stamp(due) +
-                    (kind === 'stop' ? ':' + clock(due).slice(-2) : '')}
-              </div>
-            )}
-            <section className="schedule-risk">
-              <div>
-                <AlertTriangle size={16} />
-                {kind === 'stop'
-                  ? '停止可能中断写入，已提交的数据不会撤销。若执行提前结束则跳过。'
-                  : kind === 'idle'
-                    ? '重试可能重复提交数据。请核对上次处理进度和机器人状态，确认后满足条件即触发。'
-                    : '再次执行会生成新执行 ID，可能重复提交数据。请先核对业务是否已完成。'}
-              </div>
-              <label>
-                <input
-                  type="checkbox"
-                  title="确认已核对任务、触发条件及操作风险，之后仍需点击确认添加"
-                  aria-label="我已了解操作风险"
-                  checked={confirmed}
-                  disabled={!!issue}
-                  onChange={(e) => consent(e.target.checked)}
-                />
-                我已了解操作风险
-              </label>
-            </section>
           </>
         )}
         <small>演示时间 {stamp(now)} · 仅在当前标签页模拟，不操作影刀。</small>
@@ -280,13 +151,11 @@ function CreateSchedule({
         {!reason && (
           <button
             className="btn primary schedule-submit"
-            disabled={!confirmed || !!issue}
-            title={
-              issue || (!confirmed ? '请先确认操作风险' : '添加一次性模拟操作，触发前可在定时管理中撤销')
-            }
-            onClick={() => add(kind, due)}
+            disabled={!!issue}
+            title={issue || '添加一次性模拟操作，触发前可在定时管理中撤销'}
+            onClick={() => add(kind, input)}
           >
-            确认添加
+            添加{choices[kind].title}
           </button>
         )}
       </footer>
@@ -321,7 +190,7 @@ function ScheduleList({ items, now, available, queues, cancel, advance, free, cl
         <p>
           {available
             ? '仅本标签页模拟。快进会同时核对其他到期操作。已触发仅表示已受理，请到执行记录或看板查看结果。'
-            : '连接中断。空闲重试会等待重连，定时执行和延时停止到点跳过，可撤销待触发操作。'}
+            : '连接中断。空闲重试会等待重连，其他操作到点跳过，可撤销待触发操作。'}
         </p>
         <div className="schedule-days">
           <button
@@ -373,9 +242,7 @@ function ScheduleList({ items, now, available, queues, cancel, advance, free, cl
                         ? '等待连接'
                         : queueText(machine)
                       : '原机器人在线且空闲'
-                    : (kind === 'stop' ? '核对 ' : '执行 ') +
-                      stamp(due) +
-                      (kind === 'stop' ? ':' + clock(due).slice(-2) : '')}
+                    : (kind === 'stop' ? '核对 ' : '执行 ') + stamp(due) + ':' + clock(due).slice(-2)}
                 </span>
                 {waiting && (
                   <div className="actions">

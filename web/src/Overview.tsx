@@ -1,4 +1,13 @@
-import { useState, useMemo, useRef, useEffect, type ReactNode } from 'react'
+import {
+  useState,
+  useMemo,
+  useRef,
+  useEffect,
+  type ReactNode,
+  type MouseEvent,
+  type KeyboardEvent,
+  type FocusEvent,
+} from 'react'
 import {
   ArrowRight,
   CalendarDays,
@@ -20,7 +29,6 @@ import {
   type Scope,
   failureTime,
   halfHour,
-  today,
   demoTime,
   demoDate,
   pad,
@@ -136,19 +144,23 @@ function ScopeControl({ scope, setScope }: Pick<Props, 'scope' | 'setScope'>) {
 const slotNumbers = Array.from({ length: 48 }, (_, i) => i)
 const slotTime = (slot: number) => pad(Math.floor(slot / 2)) + (slot % 2 ? ':30' : ':00')
 const interval = (slot: number) => slotTime(slot) + ' – ' + slotTime(slot + 1)
-const todaySlot = Math.floor((demoTime - today) / 1800000)
-const days = Array.from({ length: 7 }, (_, i) => {
-  const at = today - i * 86400000
-  const key = day(at)
-  return {
-    i,
-    key,
-    label: i === 0 ? '今天' : i === 1 ? '昨天' : key.slice(5).replace('-', '/'),
-    weekday: '周' + '日一二三四五六'[new Date(at).getDay()],
-  }
-})
-const allDays = days.map((d) => d.i)
-function slotData(runs: Run[]) {
+const midnight = (time: number) => new Date(time).setHours(0, 0, 0, 0)
+const week = (today: number) =>
+  Array.from({ length: 7 }, (_, i) => {
+    const at = today - i * 86400000
+    const key = day(at)
+    return {
+      i,
+      key,
+      label: i === 0 ? '今天' : i === 1 ? '昨天' : key.slice(5).replace('-', '/'),
+      weekday: '周' + '日一二三四五六'[new Date(at).getDay()],
+    }
+  })
+const allDays = [0, 1, 2, 3, 4, 5, 6]
+function slotData(runs: Run[], now: number) {
+  const today = midnight(now),
+    todaySlot = halfHour(now),
+    days = week(today)
   const series = days.map((d) => ({
     ...d,
     total: 0,
@@ -159,7 +171,7 @@ function slotData(runs: Run[]) {
     })),
   }))
   const atTime = (at: number) => {
-    if (at > demoTime || at < today - 6 * 86400000) return
+    if (at > now || at < today - 6 * 86400000) return
     const seriesDay = series[Math.ceil((today - at) / 86400000)]
     const bucket = seriesDay.buckets[halfHour(at)]
     bucket.observed = true
@@ -183,8 +195,10 @@ const kind = (b: Bucket) => (b.future ? 'future' : !b.observed ? 'empty' : b.row
 const status = (b: Bucket) =>
   b.future ? '未到时间' : !b.observed ? '无记录' : b.rows.length ? b.rows.length + ' 次异常' : '无异常'
 
-function FailureTrend({ runs, go }: Pick<Props, 'runs' | 'go'>) {
-  const series = useMemo(() => slotData(runs), [runs])
+function FailureTrend({ runs, go, now }: Pick<Props, 'runs' | 'go'> & { now: number }) {
+  const todaySlot = halfHour(now)
+  const series = useMemo(() => slotData(runs, now), [runs, now])
+  const days = series
   const [selected, choose] = useState(() => {
     const stored = read<number[]>('trendDays', allDays)
     const valid = allDays.filter((i) => Array.isArray(stored) && stored.includes(i))
@@ -204,8 +218,8 @@ function FailureTrend({ runs, go }: Pick<Props, 'runs' | 'go'>) {
   const [focused, focus] = useState({ date: 0, slot: 0 })
   const [detail, inspect] = useState({ date: 0, slot: 0 })
   const modal = useRef<HTMLDialogElement>(null)
-  const chosen = series.filter((d) => selected.includes(d.i))
-  const activeDate = selected.includes(focused.date) ? focused.date : chosen[0].i
+  const chosen = useMemo(() => series.filter((d) => selected.includes(d.i)), [series, selected])
+  const activeDate = focused.date === -1 || selected.includes(focused.date) ? focused.date : chosen[0].i
   const show = (date: number, slot: number, el: HTMLButtonElement) => {
     const rect = el.getBoundingClientRect()
     const width = Math.min(420, window.innerWidth - 24)
@@ -225,11 +239,64 @@ function FailureTrend({ runs, go }: Pick<Props, 'runs' | 'go'>) {
       window.removeEventListener('resize', close)
     }
   }, [!!hint])
+
+  const profile = useMemo(() => {
+    const totals = slotNumbers.map((slot) => chosen.reduce((n, d) => n + d.buckets[slot].rows.length, 0))
+    const observed = slotNumbers.map((slot) => chosen.some((d) => d.buckets[slot].observed))
+    const summary = totals.map((n, slot) =>
+      observed[slot]
+        ? '共 ' + n + ' 次'
+        : chosen.every((d) => d.buckets[slot].future)
+          ? '未到时间'
+          : '无记录',
+    )
+    const total = observed.some(Boolean) ? totals.reduce((a, b) => a + b, 0) : '—'
+    const max = Math.max(...totals)
+    const peak = totals.indexOf(max)
+    const highest = Math.max(...chosen.flatMap((d) => d.buckets.map((b) => b.rows.length)))
+    return { totals, summary, observed, total, max, peak, highest }
+  }, [chosen])
+  const open = (date: number, slot: number) => {
+    inspect({ date, slot })
+    close()
+    modal.current?.showModal()
+  }
+  const aggregate = chosen.length > 1
+  const focusCell = (date: number, slot: number, row: number) => ({
+    tabIndex: date === activeDate && slot === focused.slot ? 0 : -1,
+    'aria-describedby': hint?.slot === slot && hint.date === date ? 'ov-tooltip' : undefined,
+    onMouseEnter: (e: MouseEvent<HTMLButtonElement>) => show(date, slot, e.currentTarget),
+    onFocus: (e: FocusEvent<HTMLButtonElement>) => {
+      focus({ date, slot })
+      show(date, slot, e.currentTarget)
+    },
+    onBlur: close,
+    onKeyDown: (e: KeyboardEvent<HTMLButtonElement>) => {
+      if (e.key === 'Escape') close()
+      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return
+      e.preventDefault()
+      const column =
+        e.key === 'Home'
+          ? 0
+          : e.key === 'End'
+            ? 47
+            : slot + Number(e.key === 'ArrowRight') - Number(e.key === 'ArrowLeft')
+      const target = row + Number(e.key === 'ArrowDown') - Number(e.key === 'ArrowUp')
+      const dest = target === -1 ? 'total' : chosen[target]?.key
+      if (dest)
+        e.currentTarget
+          .closest('.ov-plot')
+          ?.querySelector<HTMLButtonElement>('[data-date="' + dest + '"] [data-slot="' + column + '"]')
+          ?.focus()
+    },
+    onClick: () => open(date, slot),
+  })
   const singleToday = selected.length === 1 && selected[0] === 0
   return (
     <section className="card trend ov-trend">
       <div className="ov-head">
-        <h2>异常热力图</h2>
+        <h2 title="以首次报错时间为准，按每 30 分钟统计">异常热力图</h2>
+        <small className="ov-unit">每 30 分钟</small>
         <div className="ov-legend" role="group" aria-label="选择要展示的日期">
           {days.map((d) => {
             const checked = selected.includes(d.i)
@@ -266,33 +333,47 @@ function FailureTrend({ runs, go }: Pick<Props, 'runs' | 'go'>) {
       <div className="ov-scroll">
         <div
           className="ov-plot"
+          style={{
+            gridTemplateRows:
+              'minmax(var(--bar),1.48fr) repeat(' + chosen.length + ',minmax(var(--cell),1fr)) 15px',
+          }}
           role="group"
           aria-label="半小时异常次数。左右箭头切换时间，上下切换日期，回车查看明细"
           onMouseLeave={close}
         >
-          <header className="ov-axis" aria-hidden="true">
-            <span>日期</span>
-            <div>
-              {[0, 6, 12, 18, 24, 30, 36, 42, 48].map((slot) => (
-                <span key={slot} style={{ left: (100 * slot) / 48 + '%' }}>
-                  {slotTime(slot)}
-                </span>
-              ))}
-            </div>
-            <span>合计</span>
+          <header className="ov-axis" data-date="total">
+            <span title="所选日期每半小时累计的异常次数">{aggregate ? '累计' : '趋势'}</span>
+            {profile.totals.map((n, slot) => (
+              <button
+                type="button"
+                key={slot}
+                className="ov-bar"
+                data-slot={slot}
+                aria-label={interval(slot) + '，' + profile.summary[slot] + '，查看明细'}
+                data-column={hint?.slot === slot || undefined}
+                data-peak={(!!n && n === profile.max) || undefined}
+                {...focusCell(-1, slot, -1)}
+              >
+                {profile.observed[slot] && (
+                  <i style={{ height: n ? Math.max(9, (n * 100) / profile.max) + '%' : '1px' }} />
+                )}
+              </button>
+            ))}
+            <strong title="所选日期异常总数">{profile.total}</strong>
           </header>
           {chosen.map((d, row) => (
             <div
               className="ov-row"
               key={d.key}
               data-date={d.key}
+              data-today={d.i === 0 || undefined}
               role="group"
               aria-label={d.key + ' ' + d.weekday}
             >
               <span title={d.key + ' ' + d.weekday}>{d.i < 2 ? d.label : d.weekday}</span>
               {d.buckets.map((b, slot) => {
                 const count = b.rows.length
-                const active = hint?.slot === slot && hint.date === d.i
+
                 return (
                   <button
                     key={slot}
@@ -302,74 +383,73 @@ function FailureTrend({ runs, go }: Pick<Props, 'runs' | 'go'>) {
                     data-kind={kind(b)}
                     data-level={Math.min(count, 4)}
                     data-column={hint?.slot === slot || undefined}
-                    tabIndex={d.i === activeDate && slot === focused.slot ? 0 : -1}
+                    data-peak={(count > 0 && count === profile.highest) || undefined}
                     aria-label={d.key + ' ' + interval(slot) + ' · ' + status(b) + '，查看任务'}
-                    aria-describedby={active ? 'ov-tooltip' : undefined}
-                    onMouseEnter={(e) => show(d.i, slot, e.currentTarget)}
-                    onFocus={(e) => {
-                      focus({ date: d.i, slot })
-                      show(d.i, slot, e.currentTarget)
-                    }}
-                    onBlur={close}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape') close()
-                      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key))
-                        return
-                      e.preventDefault()
-                      const column =
-                        e.key === 'Home'
-                          ? 0
-                          : e.key === 'End'
-                            ? 47
-                            : slot + Number(e.key === 'ArrowRight') - Number(e.key === 'ArrowLeft')
-                      const target = row + Number(e.key === 'ArrowDown') - Number(e.key === 'ArrowUp')
-                      const dest = chosen[target]
-                      if (dest)
-                        e.currentTarget
-                          .closest('.ov-plot')
-                          ?.querySelector<HTMLButtonElement>(
-                            '[data-date="' + dest.key + '"] [data-slot="' + column + '"]',
-                          )
-                          ?.focus()
-                    }}
-                    onClick={() => {
-                      inspect({ date: d.i, slot })
-                      close()
-                      modal.current?.showModal()
-                    }}
+                    {...focusCell(d.i, slot, row)}
                   >
                     {count > 99 ? '+' : count || ''}
                   </button>
                 )
               })}
-              <strong title={d.key + ' 共 ' + d.total + ' 次异常'}>
+              <strong
+                title={d.key + (d.buckets.some((b) => b.observed) ? ' 共 ' + d.total + ' 次异常' : ' 无记录')}
+              >
                 {d.buckets.some((b) => b.observed) ? d.total : '—'}
               </strong>
             </div>
           ))}
+
+          <footer className="ov-times" aria-hidden="true">
+            <span />
+            <div>
+              {[0, 6, 12, 18, 24, 30, 36, 42, 48].map((slot) => (
+                <span key={slot} style={{ left: (100 * slot) / 48 + '%' }}>
+                  {slotTime(slot)}
+                </span>
+              ))}
+            </div>
+          </footer>
         </div>
       </div>
       <div className="ov-key">
-        <small title="异常按首次报错时间统计，重试成功后仍保留；无记录表示该时段没有符合口径的执行或报错记录。">
-          按报错时间 · 每 30 分钟
-        </small>
-        <span>
-          <i data-kind="empty" />
-          无记录
-        </span>
-        <span>
-          <i data-kind="future" />
-          未到时间
-        </span>
-        <span>
-          <i data-kind="zero" />0 次
-        </span>
-        {[1, 2, 3, 4].map((n) => (
-          <span key={n}>
-            <i data-level={n} />
-            {n === 4 ? '4 次及以上' : n + ' 次'}
+        {profile.max ? (
+          <button
+            type="button"
+            className="ov-peak"
+            onClick={() => open(-1, profile.peak)}
+            title="按首次报错时间统计所选日期，每半小时累计。点击查看峰值明细"
+          >
+            <Activity size={15} />
+            {aggregate ? '累计峰值' : '峰值'}
+            <b>
+              {slotTime(profile.peak)}–{slotTime(profile.peak + 1)}
+            </b>
+            <strong>{profile.max} 次</strong>
+            <MoveUpRight size={13} />
+          </button>
+        ) : (
+          <small>
+            {chosen.some((d) => d.buckets.some((b) => b.observed)) ? '所选日期无异常' : '所选日期无记录'}
+          </small>
+        )}
+        <div className="ov-scale">
+          <span>
+            <i data-kind="empty" />
+            无记录
           </span>
-        ))}
+          <span>
+            <i data-kind="future" />
+            未到时间
+          </span>
+          <span aria-label="每格异常次数，颜色越深次数越多">
+            0
+            <i data-kind="zero" title="有执行记录，无异常" />
+            {[1, 2, 3, 4].map((n) => (
+              <i key={n} data-level={n} title={n === 4 ? '4 次及以上' : n + ' 次'} />
+            ))}
+            4+ 次
+          </span>
+        </div>
       </div>
       {hint && (
         <div
@@ -379,7 +459,9 @@ function FailureTrend({ runs, go }: Pick<Props, 'runs' | 'go'>) {
           style={{ left: hint.left, top: hint.top, width: hint.width }}
         >
           <div className="splitline">
-            <b>{interval(hint.slot)}</b>
+            <b>
+              {interval(hint.slot)} · {profile.summary[hint.slot]}
+            </b>
             <span>点击查看明细</span>
           </div>
           {chosen.map((d) => {
@@ -393,7 +475,7 @@ function FailureTrend({ runs, go }: Pick<Props, 'runs' | 'go'>) {
             )
           })}
           {hint.slot === todaySlot && selected.includes(0) && (
-            <small>今天统计至 {clock(demoTime).slice(0, 5)}</small>
+            <small>今天统计至 {clock(now).slice(0, 5)}</small>
           )}
         </div>
       )}
@@ -414,7 +496,7 @@ function FailureTrend({ runs, go }: Pick<Props, 'runs' | 'go'>) {
                   <div className="splitline">
                     <b>
                       {d.key} {d.weekday}
-                      {d.i === 0 && detail.slot === todaySlot ? ' · 截至 ' + clock(demoTime).slice(0, 5) : ''}
+                      {d.i === 0 && detail.slot === todaySlot ? ' · 截至 ' + clock(now).slice(0, 5) : ''}
                     </b>
                     {bucket.rows.length ? (
                       <button
@@ -449,6 +531,7 @@ function FailureTrend({ runs, go }: Pick<Props, 'runs' | 'go'>) {
 }
 
 type Props = {
+  live?: { now: number; last: string }
   scope: Scope
   setScope: (v: Scope) => void
   runs: Run[]
@@ -474,6 +557,7 @@ type Props = {
   render: (rows: Run[]) => ReactNode
 }
 export function Overview({
+  live,
   runs,
   errors,
   mark,
@@ -488,7 +572,8 @@ export function Overview({
   render,
 }: Props) {
   const [q, search] = useState('')
-  const recent = runs.filter((r) => r.time >= today && r.time <= demoTime)
+  const now = live?.now ?? demoTime
+  const recent = runs.filter((r) => r.time >= midnight(now) && r.time <= now)
   const pending = errors.filter((r) => mark(r) === '待处理')
   const count = (r: Run[]) => r.filter((x) => x.state === '异常').length
   const rate = (r: Run[]) => {
@@ -499,7 +584,9 @@ export function Overview({
   const detail = activeRetries.filter((r) =>
     [r.name, r.robot].join(' ').toLowerCase().includes(q.toLowerCase().trim()),
   )
-  const ranges = Array.from({ length: 17 }, (_, i) => recent.filter((r) => toHour(r.time) === i))
+  const ranges = Array.from({ length: Math.max(2, toHour(now) + 1) }, (_, i) =>
+    recent.filter((r) => toHour(r.time) === i),
+  )
   const metrics = [
     {
       label: '今日运行',
@@ -513,7 +600,7 @@ export function Overview({
     },
     {
       label: '运行成功率',
-      count: rate(recent).toFixed(2),
+      count: recent.some((r) => r.state === '完成' || r.state === '异常') ? rate(recent).toFixed(2) : '—',
       unit: '%',
       icon: CircleCheck,
       cls: 'green',
@@ -559,8 +646,9 @@ export function Overview({
           <h1>运行看板</h1>
           <p>
             <CalendarDays size={14} />
-            {demoDate}
-            <span className="middot">·</span>上次巡检 {scanned ? '16:20' : '16:10'}
+            {live ? new Date(now).toLocaleDateString('zh-CN', { dateStyle: 'full' }) : demoDate}
+            <span className="middot">·</span>上次巡检{' '}
+            {live ? live.last || '暂无记录' : scanned ? '16:20' : '16:10'}
           </p>
         </div>
         <div className="actions">
@@ -573,7 +661,11 @@ export function Overview({
             className="btn primary"
             onClick={scan}
             disabled={busy || !canRun}
-            title="回放一次演示巡检，仅使用模拟数据"
+            title={
+              live
+                ? '立即巡检真实影刀任务，跳过本轮排班和时间限制，遵循已保存的 AI 与重试设置'
+                : '回放一次演示巡检，仅使用模拟数据'
+            }
           >
             {busy ? <LoaderCircle className="spin" size={16} /> : <Play fill="currentColor" size={15} />}
             {busy ? '巡检中…' : '立即巡检'}
@@ -598,7 +690,7 @@ export function Overview({
         ))}
       </div>
       <div className="charts">
-        <FailureTrend runs={runs} go={go} />
+        <FailureTrend runs={runs} go={go} now={now} />
         <section className="card breakdown">
           <div className="splitline">
             <h2>异常处理进度</h2>

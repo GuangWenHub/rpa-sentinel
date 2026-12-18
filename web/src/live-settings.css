@@ -1,0 +1,121 @@
+.ls-root fieldset.cfg-panel {
+  min-width: 0;
+  margin: 0;
+}
+.ls-root .cfg-row > div:first-child {
+  flex: 1 1 230px;
+  min-width: 0;
+}
+.ls-root .cfg-row > .cfg-tools {
+  flex-wrap: wrap;
+}
+.ls-root input,
+.ls-root select {
+  max-width: 100%;
+}
+.ls-root .cfg-error .btn {
+  margin-left: auto;
+}
+.ls-stats .st-tools {
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+.ls-stats .st-pop {
+  max-height: min(66vh, 560px);
+  overflow: auto;
+}
+.ls-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 15px;
+}
+.ls-cache,
+.ls-detail {
+  border-top: 1px solid var(--line);
+  margin-top: 15px;
+  padding-top: 12px;
+}
+.ls-cache p,
+.ls-summary-line,
+.ls-meta {
+  color: var(--muted);
+  line-height: 1.65;
+  font-size: 13px;
+  margin-bottom: 10px;
+}
+.ls-meta {
+  margin: 14px 0;
+}
+.ls-cache button {
+  color: var(--red);
+}
+.ls-detail summary {
+  color: var(--blue);
+  cursor: pointer;
+  font-size: 13px;
+}
+.ls-list {
+  max-height: 250px;
+  overflow: auto;
+  margin-top: 10px;
+}
+.ls-list button {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 4px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--line);
+}
+.ls-list button:hover {
+  background: var(--soft);
+}
+.ls-summary {
+  width: min(520px, 94vw);
+  overflow-wrap: anywhere;
+}
+.ls-facts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.ls-facts div {
+  padding: 14px;
+  background: var(--soft);
+  border-radius: 10px;
+}
+.ls-facts b {
+  display: block;
+  margin-top: 4px;
+  color: var(--text);
+  font-size: 19px;
+}
+@media (max-width: 700px) {
+  .ls-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ls-stats .st-pop {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    max-height: 82dvh;
+  }
+  .ls-root .cfg-row > div:first-child {
+    flex-basis: 180px;
+  }
+}
+
+.ls-root .cfg-layout :is(button, input, select) {
+  scroll-margin-top: 120px;
+}
+@media (max-width: 1020px) {
+  .ls-root > .heading {
+    position: static;
+  }
+}

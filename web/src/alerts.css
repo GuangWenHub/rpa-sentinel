@@ -64,6 +64,17 @@
   color: var(--text);
   font-weight: 600;
 }
+.alert-line .alert-ai {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  background: var(--soft);
+  color: var(--muted);
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  margin-top: 2px;
+}
 .alert-indicator {
   height: 7px;
   width: 7px;

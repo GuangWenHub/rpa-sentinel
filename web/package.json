@@ -4,7 +4,8 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && npm run build:demo && vite build --mode live",
+    "build:demo": "vite build --mode demo",
     "test": "node tests/check.mjs"
   },
   "dependencies": {

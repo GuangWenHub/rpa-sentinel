@@ -2,38 +2,60 @@ import { useState } from 'react'
 import type { FeishuModel } from './Feishu'
 
 const loopback = location.protocol === 'http:' && location.hostname === '127.0.0.1'
-const key = loopback ? location.hash.match(/^#sentinel=([\w-]{43})$/)?.[1] : undefined
+const match = loopback ? location.hash.match(/^#sentinel=([\w-]{43})(?:&job=([\w-]{1,128}))?$/) : null
+const key = match?.[1]
+export const focusJob = match?.[2]
 if (key) history.replaceState(null, '', location.pathname)
 export const localConnected = !!key
-export const reopen = loopback && !key
-const help = '本机助手连接已失效，请重新双击「启动本机预览.vbs」。'
+const help = '本机连接不可用，请从托盘或双击「启动新版巡检控制台.vbs」重新打开。'
 
-export async function postLocal<T>(route: string, body: unknown): Promise<T> {
-  if (!key || !['robots', 'watch', 'feishu', 'ping'].includes(route)) throw new Error(help)
+let session: Promise<string> | undefined
+async function exchange(ticket: string) {
+  const res = await fetch('/api/session', {
+    method: 'POST',
+    redirect: 'error',
+    cache: 'no-store',
+    credentials: 'omit',
+    headers: { 'Content-Type': 'application/json', 'X-Sentinel': ticket },
+    body: '{}',
+    signal: AbortSignal.timeout(7000),
+  })
+  if (!res.ok) throw new Error(help)
+  const token = (await res.json()).key
+  if (typeof token !== 'string' || !/^[-\w]{43}$/.test(token)) throw new Error(help)
+  return token
+}
+
+export async function postLocal<T>(route: string, body: Record<string, unknown> = {}): Promise<T> {
+  if (!key || !/^[a-z-]+$/.test(route)) throw new Error(help)
   const abort = new AbortController()
-  const timer = setTimeout(() => abort.abort(), 110000)
+  const timer = setTimeout(() => abort.abort(), route === 'status' ? 8000 : 600000)
   try {
+    const secret = await (session ??= exchange(key).catch((e) => {
+      session = undefined
+      throw e
+    }))
     const res = await fetch('/api/' + route, {
       method: 'POST',
       redirect: 'error',
       cache: 'no-store',
       credentials: 'omit',
-      headers: { 'Content-Type': 'application/json', 'X-Sentinel': key },
+      headers: { 'Content-Type': 'application/json', 'X-Sentinel': secret },
       signal: abort.signal,
       body: JSON.stringify(body),
     })
-    if (!res.ok) throw new Error()
-    return await res.json()
-  } catch {
-    throw new Error(route === 'watch' ? '保存结果未确认，请重新打开本机预览并核对设置。' : help)
+    const data = await res.json()
+    if (!res.ok)
+      throw new Error(data?.error || (route === 'watch' ? '保存结果未确认，请重新打开并核对设置。' : help))
+    return data as T
+  } catch (error) {
+    if (error instanceof TypeError || abort.signal.aborted)
+      throw new Error('连接中断，操作结果待核实。请先刷新数据，避免重复操作。')
+    throw error
   } finally {
     clearTimeout(timer)
   }
 }
-if (key)
-  window.setInterval(() => {
-    postLocal('ping', {}).catch(() => {})
-  }, 30000)
 
 export function useFeishu(): FeishuModel {
   const [pending, busy] = useState(false)

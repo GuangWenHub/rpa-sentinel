@@ -1,0 +1,23 @@
+.live-actions .la-result {
+  display: grid;
+  gap: 8px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--soft);
+}
+.live-actions .schedule-content [role='alert'],
+.live-actions .schedule-toolbar [role='alert'] {
+  color: var(--red);
+}
+.live-actions .btn.la-stop {
+  background: var(--red);
+  color: white;
+  border-color: transparent;
+}
+.live-actions .schedule-subject span:last-child {
+  max-height: 6em;
+  overflow: auto;
+}
+.live-actions .schedule-items {
+  max-height: min(54dvh, 580px);
+}

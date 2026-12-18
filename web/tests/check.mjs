@@ -176,6 +176,22 @@ try {
     console.log('private samples MiB', JSON.stringify({ before, used, closed: await memory() }))
     verify(issues.length === 0, 'no errors')
   } else {
+    async function checkControls(area) {
+      const errors = await page
+        .locator(area)
+        .locator('input:is([type=checkbox],[type=radio]):not([role=switch])')
+        .evaluateAll((nodes) => {
+          const visible = nodes.filter((n) => n.getClientRects().length)
+          return (
+            !visible.length ||
+            visible.some((node) => {
+              const rect = node.getBoundingClientRect()
+              return rect.width < 13 || rect.width > 21 || rect.height !== rect.width
+            })
+          )
+        })
+      verify(!errors, area + ' checkbox/radio controls keep compact square dimensions')
+    }
     const slot16 = loc('.ov-slot[data-slot="32"]')
     const countSel = (s) => page.locator(s).count()
     verify(
@@ -375,6 +391,7 @@ try {
     await btn('确认模拟写入').click()
     await btn('写入批次').click()
     await btn('查看与撤回').click()
+    await checkControls('.pl-dialog')
     await loc('.pl-dialog input[type=checkbox]').check()
     await btn('确认模拟撤回').click()
     verify((await text('.pl-grid:not(.pl-head)')).includes('20 分钟'), 'rollback original')
@@ -396,12 +413,14 @@ try {
     await btn('月度').click()
     await btn('全部 RPA').click()
     await loc('.st-pop input[type=text],.st-pop input[placeholder]').fill('天猫')
+    await checkControls('.st-list')
     await loc('.st-list input').check()
     await loc('.st-pop input[placeholder]').fill('京东')
     await loc('.st-list input').check()
     await click('.st-pop .primary')
     verify((await text('.st-tools')).includes('已选 2'), 'multi RPA')
     await btn('统计口径').click()
+    await checkControls('.st-pop')
     await loc('.st-pop input').check()
     await click('.st-pop .primary')
     await nav(1)
@@ -448,8 +467,7 @@ try {
     await frame()
     await click('.demo')
     await btn('重置演示数据').click()
-    await btn('确认重置').click()
-    await page.waitForLoadState('load')
+    await Promise.all([page.waitForEvent('load'), btn('确认重置').click()])
     await nav(6)
     verify((await page.getByLabel('巡检频率').inputValue()) === '10', 'reset demo')
     await page.setViewportSize({ width: 1475, height: 724 })
@@ -515,29 +533,31 @@ try {
     await btn('发送测试通知').click()
     const [trial] = await notices('test')
     verify(
-      trial?.title.includes('每日_天猫超市_销售数据记录') &&
-        trial.body.includes('bot1') &&
+      trial?.title === '每日_天猫超市_销售数据记录' &&
+        trial.body.includes('AI 自动重试 · 未发起') &&
         trial.body.includes('页面元素定位超时'),
-      'system notification test includes task, robot and summary',
+      'system notification test includes only task, summary and actual AI retry state',
     )
     await closePopup()
     await btn('立即巡检').click()
     await loc('.alert-card').waitFor()
     const [failure] = await notices('failure')
     verify(
-      failure?.title.includes('每日_天猫超市_销售数据记录') &&
-        failure.body.includes('bot1') &&
+      failure?.title === '每日_天猫超市_销售数据记录' &&
+        failure.body.includes('AI 自动重试 · 未发起') &&
         failure.body.includes('页面元素定位超时') &&
         failure.body.includes('导出明细') &&
-        failure.body.includes('另有'),
-      'system alert explains the failed task and points to other failures',
+        failure.body.split('\n').length === 2 &&
+        !/bot1|已遮盖|另有|每日_/.test(failure.body),
+      'alert pairs the task name with the error and AI status only',
     )
     const card = await text('.alert-card')
     verify(
       card.includes('每日_天猫超市_销售数据记录') &&
         card.includes('页面元素定位超时') &&
         card.includes('导出明细') &&
-        card.includes('bot1'),
+        card.includes('AI 自动重试 · 未发起') &&
+        !card.includes('已遮盖'),
       'task name and cause in alert',
     )
     verify((await page.locator('.alert-card .alert-line').count()) === 2, 'multiple tasks grouped')
@@ -689,6 +709,7 @@ try {
         (await page.locator('.cfg-tags button').count()) === 7,
       'keyword match and dedupe',
     )
+    await checkControls('.cfg-names')
     await shot('protection')
     await btn('移除关键词 天猫').click()
     verify((await protect.isChecked()) && (await protect.isEnabled()), 'manual protected survives')
@@ -736,6 +757,7 @@ try {
     verify((await loc('.plan-blocked').isVisible()) && !(await loc('.pl-list').count()), 'plans gated on key')
     await btn('影刀连接设置').click()
     await source('fallback').check()
+    await checkControls('.cfg-sources')
     await shot('connection')
     await btn('保存设置').click()
     await nav(7)
@@ -876,6 +898,7 @@ print('ok')`
       const botLog = () => page.locator('.robot-log > div > span').allTextContents()
       await nav(8)
       verify((await countSel('.robot-row')) === 6, 'all robots')
+      await checkControls('.robot-row')
       await shot('robots')
       await field('admin 上线提醒').uncheck()
       await field('admin 掉线提醒').uncheck()
@@ -1021,25 +1044,118 @@ print('ok')`
     }
     await click('.demo')
     await btn('重置演示数据').click()
-    await btn('确认重置').click()
-    await page.waitForLoadState('load')
+    await Promise.all([page.waitForEvent('load'), btn('确认重置').click()])
     {
       await nav(3)
       const run = (id, part) => loc('.records [data-execution="' + id + '"] ' + part)
       const schedule = (id) => run(id, '.row-schedule').click()
       const row = (kind, state) => loc('.schedule-item[data-kind="' + kind + '"][data-state="' + state + '"]')
-      const risk = field('我已了解操作风险')
       const add = async (kind) => {
-        verify(await loc('.schedule-submit').isDisabled(), kind + ' requires explicit confirmation')
-        await risk.check()
+        verify(
+          (await countSel('.schedule-risk, .schedule-create input[type=checkbox]')) === 0 &&
+            (await loc('.schedule-submit').isEnabled()),
+          kind + ' valid action ready without extra consent',
+        )
         await click('.schedule-submit')
         await row(kind, 'waiting').waitFor()
+      }
+      const assertLinked = async (mode) => {
+        const time = field('执行时间'),
+          date = field('执行日期'),
+          delay = field('延迟分钟')
+        const current = (await text('.schedule-content > small')).match(/\d{4}-\d\d-\d\d \d\d:\d\d/)[0]
+        const minutes = async () =>
+          (Date.parse((await date.inputValue()) + 'T' + (await time.inputValue()) + 'Z') -
+            Date.parse(current.replace(' ', 'T') + 'Z')) /
+          60000
+        await delay.fill('1445')
+        verify((await minutes()) === 1445, mode + ' minutes reflected in date and time across midnight')
+        await time.fill('09:17')
+        verify(
+          Number(await delay.inputValue()) === (await minutes()) && (await minutes()) > 0,
+          mode + ' time reflected in minutes',
+        )
+        await btn('指定日期').click()
+        const future = new Date(Date.parse(current.slice(0, 10) + 'T00:00Z') + 3 * 86400000)
+        await date.fill(future.toISOString().slice(0, 10))
+        verify(
+          Number(await delay.inputValue()) === (await minutes()),
+          mode + ' custom date reflected in minutes',
+        )
       }
       const total = async () => (await text('.result b')).replaceAll(',', '')
       const failed = 'YD-65095',
         running = 'YD-65094',
         finished = 'YD-65091'
       verify(await run('YD-65096', '.row-schedule').isDisabled(), 'queued run cannot be scheduled')
+      await page.setViewportSize({ width: 1154, height: 724 })
+      await schedule(failed)
+      await btn('定时重试').click()
+      await assertLinked('retry')
+      await field('延迟分钟').fill('15')
+      const selectedTime = await field('执行时间').inputValue()
+      await btn('定时再次执行').click()
+      verify((await field('执行时间').inputValue()) === selectedTime, 'switching actions keeps time')
+      await btn('定时重试').click()
+      await shot('schedule-retry')
+      await add('retry')
+      await closePopup()
+      verify(await run(failed, '.again').isDisabled(), 'timed retry reserves original')
+      await page.reload()
+      await nav(3)
+      await click('.schedule-open')
+      await row('retry', 'waiting').waitFor()
+      await btn('快进至触发').click()
+      await row('retry', 'done').waitFor()
+      verify(
+        (await row('retry', 'done').innerText()).includes('原异常重试 · ' + failed),
+        'scheduled retry targets original while machine busy',
+      )
+      await closePopup()
+      verify(
+        (await run(failed, '.row-retry').innerText()) === '重试中' && (await total()) === '10000',
+        'scheduled retry never creates another execution',
+      )
+      await click('.demo')
+      await btn('重置演示数据').click()
+      await Promise.all([page.waitForEvent('load'), btn('确认重置').click()])
+      await nav(3)
+      await schedule(failed)
+      await btn('定时重试').click()
+      await add('retry')
+      await closePopup()
+      await nav(2)
+      await click('.vlist [data-execution="' + failed + '"] .solve-btn')
+      await nav(3)
+      await click('.schedule-open')
+      verify(
+        (await row('retry', 'skipped').innerText()).includes('已处理或已恢复'),
+        'marking a scheduled exception as solved prevents the retry',
+      )
+      await closePopup()
+      await nav(2)
+      await click('.vlist [data-execution="' + failed + '"] .solve-btn')
+      await nav(3)
+      await schedule(failed)
+      await btn('定时重试').click()
+      await add('retry')
+      await closePopup()
+      await nav(7)
+      await btn('模拟后端断线').click()
+      await nav(3)
+      await click('.schedule-open')
+      await btn('快进至触发').click()
+      verify(
+        (await loc('.schedule-items').innerText()).includes('连接不可用或机器人离线，未补发'),
+        'missed scheduled retry is skipped offline',
+      )
+      await closePopup()
+      await click('.pulsebox .restart-btn')
+      await btn('暂停巡检').waitFor()
+      verify(
+        (await run(failed, '.row-retry').isEnabled()) && (await total()) === '10000',
+        'restoring the connection does not resend a skipped retry',
+      )
       await schedule(failed)
       const queue = await text('.schedule-machine')
       verify(
@@ -1069,12 +1185,14 @@ print('ok')`
         'idle retry reuses the original run',
       )
       await schedule(running)
+      await assertLinked('stop')
       await field('延迟分钟').fill('0')
       verify(
         (await text('.schedule-error')).includes('整数分钟') && (await loc('.schedule-submit').isDisabled()),
         'zero minute delay rejected',
       )
       await field('延迟分钟').fill('5')
+      await shot('schedule-stop')
       await add('stop')
       await btn('快进至触发').click()
       await row('stop', 'done').waitFor()
@@ -1087,6 +1205,7 @@ print('ok')`
         .locator('.records [data-execution="' + running + '"] .badge', { hasText: '已停止' })
         .waitFor()
       await schedule(finished)
+      await assertLinked('again')
       await btn('今天').click()
       await field('执行时间').fill('00:00')
       verify(
@@ -1095,12 +1214,7 @@ print('ok')`
       )
       await btn('明天').click()
       await field('执行时间').fill('08:30')
-      await risk.check()
-      await btn('指定日期').click()
-      verify(
-        (await field('执行日期').isVisible()) && !(await risk.isChecked()),
-        'rescheduling resets consent',
-      )
+      verify(Number(await field('延迟分钟').inputValue()) > 0, 'tomorrow at specific time')
       await add('again')
       await btn('撤销计划').click()
       verify(
@@ -1137,6 +1251,7 @@ print('ok')`
     await page.mouse.move(0, 0)
     await shot('overview')
     for (const [width, height] of [
+      [1154, 724],
       [1475, 724],
       [1120, 700],
       [1366, 768],
@@ -1158,7 +1273,49 @@ print('ok')`
         )
         if (diff > 2) console.log('overflow', width, i, diff)
         verify(diff <= 2, 'overflow ' + width + ' page ' + i)
-        if (width === 1475 && [1, 2, 3, 8].includes(i)) {
+        if (i === 1 && width === 1154) {
+          verify(
+            await loc('.ov-scroll').evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+            'heatmap fits reported viewport',
+          )
+          await shot('overview-1154')
+          await click('.ov-peak')
+          verify((await text('.ov-detail')).includes('天猫超市'), 'peak opens matching half-hour details')
+          await closePopup()
+        }
+        if ([2, 3].includes(i) && [1154, 1475, 390].includes(width)) {
+          await btn('显示列').click()
+          verify(
+            await page.locator('.column-option').evaluateAll(
+              (items) =>
+                items.length === 4 &&
+                items.every((l) => {
+                  const box = l.querySelector('input').getBoundingClientRect(),
+                    t = l.querySelector('span').getBoundingClientRect()
+                  return (
+                    box.width === 17 &&
+                    box.height === 17 &&
+                    t.left > box.right &&
+                    t.height < 26 &&
+                    t.right <= l.getBoundingClientRect().right &&
+                    l.scrollWidth <= l.clientWidth
+                  )
+                }),
+            ),
+            'compact display columns ' + i + ' at ' + width,
+          )
+          if (width === 1154 && i === 3) await shot('columns')
+          await loc('.column-option span').click()
+          verify(!(await loc('.column-option input').isChecked()), 'click label toggles choice')
+          await btn('恢复默认').click()
+          await btn('完成').click()
+          verify(
+            await loc('.vlist').evaluate((e) => e.scrollWidth <= e.clientWidth + 1),
+            'no nested horizontal scroll ' + width + ' ' + i,
+          )
+          if (width === 1154) await shot('list-' + i)
+        }
+        if ([1154, 1475].includes(width) && [1, 2, 3, 8].includes(i)) {
           verify(
             await loc('.pulsebox button').evaluate((e) => e.getBoundingClientRect().bottom <= innerHeight),
             'sidebar fits ' + i,
@@ -1174,7 +1331,7 @@ print('ok')`
               ),
               'visible row buttons ' + i,
             )
-          await shot('page-' + i)
+          if (width === 1475) await shot('page-' + i)
         }
         if (i === 1 && width === 1120) await shot('small')
         if (i === 2 && width === 390) {

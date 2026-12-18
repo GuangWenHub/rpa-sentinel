@@ -3,7 +3,9 @@ import { clock, day, read, remember, today, type Run, type Retries, type Mark } 
 import type { ExecModel } from './ExecutionActions'
 import type { useRobots } from './Robots'
 
-export type ScheduleKind = 'again' | 'idle' | 'stop'
+import { scheduleTime, type ScheduleTime } from './scheduleTime'
+
+export type ScheduleKind = 'again' | 'idle' | 'retry' | 'stop'
 export type ScheduleItem = {
   id: string
   source: Run
@@ -69,7 +71,10 @@ export function useScheduled({
   const [modal, show] = useState<string>()
   const [time, tick] = useState(Date.now)
   const now = time + timer.offset
-  const { controller, available } = robots
+  // The live helper disables demo robot *alerts*. Simulated execution and
+  // scheduling still use the demo queue, never the real robot list.
+  const { controller } = robots
+  const { available } = execution
   const open = (r?: Run) => {
     tick(Date.now())
     show(r?.id ?? 'list')
@@ -119,29 +124,27 @@ export function useScheduled({
     if (!canRepeat(r) && r.state !== '运行中') return '当前状态不支持定时操作'
     return ''
   }
-  function add(kind: ScheduleKind, due: number) {
+  const retryable = (r: Run) => r.state === '异常' && !r.recovered && mark(r) === '待处理'
+  function add(kind: ScheduleKind, input: ScheduleTime) {
     const created = Date.now() + timer.offset
     if (!row || blockedBy(row)) return
-    if (kind === 'idle') {
-      if (row.state !== '异常' || row.recovered || mark(row) !== '待处理') {
-        notify('仅待处理且未恢复的异常可等待空闲重试')
-        close()
+    if ((kind === 'idle' || kind === 'retry') && !retryable(row)) return
+    if (kind === 'stop' && row.state !== '运行中') return
+    if (kind === 'again' && !canRepeat(row)) return
+    let due = created
+    if (kind !== 'idle') {
+      const target = scheduleTime(input, created)
+      if (target.issue) {
+        // The clock may have crossed the chosen minute since the last render.
+        tick(Date.now())
         return
       }
-      due = created
-    } else {
-      if (kind === 'stop' ? row.state !== '运行中' : !canRepeat(row)) return
-      if (kind === 'stop') due = created + Math.round((due - now) / 60000) * 60000
-      if (!Number.isFinite(due) || due <= created) {
-        notify('指定时间已过，请重新设置')
-        close()
-        return
-      }
+      due = target.due
     }
     const item: ScheduleItem = {
-      id: created + '-' + row.id,
+      id: created + '-' + row.id + '-' + items.length,
       kind,
-      source: row,
+      source: { ...row },
       created,
       due,
       state: 'waiting',
@@ -168,8 +171,8 @@ export function useScheduled({
       if (retries[r.id] || execution.pending.has(r.id)) return skip('已有其他执行受理')
       if (mark(r) === '回收站') return skip('已移入回收站')
       const q = queues[r.robot]
+      if ((i.kind === 'idle' || i.kind === 'retry') && !retryable(r)) return skip('异常已处理或已恢复')
       if (i.kind === 'idle') {
-        if (mark(r) !== '待处理' || r.state !== '异常' || r.recovered) return skip('异常已处理或已恢复')
         if (!available || !q?.online || q.waiting + q.running + q.stopping > 0) continue
       } else {
         if (i.kind === 'stop' && r.state !== '运行中') return skip('原执行已结束或正在停止')
@@ -179,9 +182,9 @@ export function useScheduled({
       }
       sent.current.add(i.id)
       let note = ''
-      if (i.kind === 'idle') {
+      if (i.kind === 'idle' || i.kind === 'retry') {
         retry(r)
-        note = '队列已空，已模拟受理原异常重试'
+        note = (i.kind === 'idle' ? '队列已空' : '已到指定时间') + '，已模拟受理原异常重试 · ' + r.id
       } else {
         const result = execution.perform({ row: r, action: i.kind }, true)
         if (!result) return skip('触发前状态已变更')
@@ -208,7 +211,7 @@ export function useScheduled({
       now,
       queues,
       available,
-      idleBlocked: !!row && (row.recovered || mark(row) !== '待处理'),
+      retryBlocked: !!row && !retryable(row),
       blocked: row ? blockedBy(row) : '',
       close,
       add,
