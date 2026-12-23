@@ -227,6 +227,79 @@ def _mark(body):
     return {"ok": True, "id": uid, "mark": mark, "revision": row_revision(job, record)}
 
 
+def _failure_text(job):
+    """Keep a verified prefix out of the visible summary, never whitelist a whole line."""
+    for key in ("issueSummary", "remark", "jobRemark", "message", "errorMessage", "errorMsg"):
+        raw = job.get(key)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        text = raw.strip()
+        prefix = re.match(r"^(?:【([a-f0-9-]{36})】|\[([a-f0-9-]{36})\])", text, re.I)
+        if prefix:
+            marker = prefix[1] or prefix[2]
+            if (not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", marker, re.I)
+                    or marker.lower() != str(job.get("jobUuid")).lower()):
+                continue
+            text = text[prefix.end():].strip()
+        if text:
+            return _display(text, 650)
+    return ""
+
+
+def _attempt(job):
+    if status_cn(job.get("status")) != "异常" or job.get("executionIssue"):
+        return None
+    start, end = _millis(job.get("startTime")), _millis(job.get("endTime"))
+    if 0 < start < end:
+        return (_uid(job), start, end)
+    return None
+
+
+def _with_note(job, notes):
+    """Enrich only the in-memory projection. A later retry may reuse the ID."""
+    if not notes:
+        return job
+    uid = _uid(job)
+    events = job.get("failureEvents") or []
+    if events:
+        for event in events:
+            key = (uid, event.get("start"), event.get("end"))
+            if key in notes and not event.get("summary") and not event.get("issue"):
+                event["summary"] = notes[key]
+    key = _attempt(job)
+    if key in notes and not _failure_text(job):
+        job["remark"] = notes[key]
+    return job
+
+
+def cache_failure_detail(uid, detail):
+    """Local repair only, never accept an arbitrary browser-provided message or mutate ledgers."""
+    key = _attempt(detail)
+    if not key or key[0] != uid:
+        raise ValueError("详情身份或异常起止时间不完整")
+    summary = _failure_text(detail)
+    if not summary or summary == "…":
+        raise ValueError("详情未提供可显示的错误说明")
+    with storage.anomaly_transaction():
+        job, issue = find_current(uid)
+        if not issue or _attempt(job) != key or _attempt(issue["job"]) != key:
+            raise ValueError("仅可补充本机能核对的同一次失败")
+        for source in (job, issue["job"]):
+            for field in ("robotUuid", "robotClientUuid"):
+                if source.get(field) and source[field] != detail.get(field):
+                    raise ValueError("执行身份不一致")
+            events = source.get("failureEvents") or []
+            if _failure_text(source) or (events and (len(events) != 1 or events[0].get("summary")
+                    or events[0].get("issue") or (uid, events[0].get("start"), events[0].get("end")) != key)):
+                raise ValueError("已有摘要或存在多次尝试，不覆盖")
+        with closing(sqlite3.connect(storage.DATA_DIR / "web_records.sqlite3")) as db, db:
+            db.executescript(_SCHEMA)
+            added = db.execute("INSERT OR IGNORE INTO failure_notes VALUES (?,?,?,?)", (*key, summary)).rowcount
+            if added:
+                db.execute("DELETE FROM generation WHERE kind='runs'")
+            return bool(added)
+
+
 def _base(job, loops, record=None, fact=None):
     uid = _uid(job)
     name = task_name(job)
@@ -243,16 +316,19 @@ def _base(job, loops, record=None, fact=None):
         failed = end or triggered
     streak = str(job.get("consecutiveErrorCount") or 0)
     advanced = bool(job.get("isAdvancedTask") or (not job.get("taskName") and job.get("robotName")))
-    summary = _display(job.get("issueSummary") or job.get("remark") or job.get("message")) if failed else ""
+    summary = _display(_failure_text(job)) if failed else ""
     return (uid, triggered, failed, _display(name, 240) or "未命名任务", _display(job.get("robotClientName"), 100),
             (end - start) // 1000 if start and end >= start else 0, state, advanced,
             int(streak) if streak.isdecimal() and len(streak) < 9 else 0, summary,
             is_loop_task(name, loops), row_revision(job, record))
 
 
-def _run_values(loops):
+def _run_values(loops, db):
     facts = read_history()
+    notes = {(uid, start, end): _display(summary, 650) for uid, start, end, summary
+             in db.execute("SELECT id,started,ended,summary FROM failure_notes")}
     for job in iter_executions():
+        _with_note(job, notes)
         fact = facts.pop(_uid(job), None)
         yield (*_base(job, loops, fact=fact), 1)
     # Keep verified original failures visible to the heatmap after source
@@ -294,6 +370,8 @@ _COLUMNS = """id TEXT PRIMARY KEY, triggered INTEGER, failed INTEGER, name TEXT,
     loop INTEGER, revision TEXT"""
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS generation (kind TEXT PRIMARY KEY, stamp TEXT);
+CREATE TABLE IF NOT EXISTS failure_notes (
+    id TEXT, started INTEGER, ended INTEGER, summary TEXT, PRIMARY KEY(id,started,ended));
 CREATE TABLE IF NOT EXISTS runs ({_COLUMNS}, live INTEGER);
 CREATE TABLE IF NOT EXISTS issues ({_COLUMNS}, mark TEXT, attention INTEGER, ai TEXT,
     latest TEXT, hasScreenshot INTEGER);
@@ -332,14 +410,16 @@ def _refresh(db):
             rule_version = hashlib.sha256(json.dumps(sorted(loops)).encode()).hexdigest()
             with db:
                 for table, files, source, count in (
-                    ("runs", names[:2], _run_values, 13),
+                    ("runs", names[:2], lambda loops: _run_values(loops, db), 13),
                     ("issues", names[2:4] + ("screenshots",), _issue_values, 17),
                 ):
-                    version = rule_version + _stamp(files)
+                    version = "summary-v2:" + rule_version + _stamp(files)
                     if cached.get(table) == version:
                         continue
                     db.execute("DELETE FROM " + table)
                     db.executemany(f"INSERT INTO {table} VALUES ({','.join(['?'] * count)})", source(loops))
+                    if table == "runs":
+                        db.execute("DELETE FROM failure_notes WHERE id NOT IN (SELECT id FROM runs WHERE live=1)")
                     db.execute("INSERT OR REPLACE INTO generation VALUES (?,?)", (table, version))
                 if before == _stamp(names):
                     return
