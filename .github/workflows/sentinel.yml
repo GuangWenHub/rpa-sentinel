@@ -1,0 +1,76 @@
+name: Sentinel PR
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sentinel-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  offline:
+    name: Sentinel offline
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check tracked files and guard fixtures
+        run: python -B -I -S scripts/check_source.py --self-test
+      - name: Match the Windows business calendar used by the date fixtures
+        run: |
+          Set-TimeZone -Id 'China Standard Time'
+          if ((Get-TimeZone).Id -ne 'China Standard Time') { throw 'Wrong test time zone' }
+      - name: Verify isolation
+        run: python -B -I -S tests/run_isolated.py --check
+      - name: Run isolated regression tests
+        run: python -B -I -S tests/run_isolated.py
+  web:
+    name: Sentinel web
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install locked dependencies
+        run: npm.cmd ci --ignore-scripts --no-audit --no-fund
+      - name: Audit build dependencies
+        run: npm.cmd audit --audit-level=high
+      - name: Type check and build demo and local console
+        run: npm.cmd run build
+      - name: Verify console with synthetic records
+        run: node tests/live.mjs
+      - name: Verify settings and local cache
+        run: node tests/local.mjs
+      - name: Verify plans with mocked responses
+        run: node tests/plans-live.mjs
+      - name: Verify standalone preview and extension package
+        run: npm.cmd test
