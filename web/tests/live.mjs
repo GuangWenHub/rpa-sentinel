@@ -30,6 +30,7 @@ const origin = 'http://127.0.0.1:50124',
   key = 'b'.repeat(43)
 const row = {
   id: 'a1',
+  hasScreenshot: true,
   name: '报表导出_测试一',
   robot: 'bot-01',
   state: '异常',
@@ -75,6 +76,7 @@ const state = {
   memory: 27,
   cpu: 0.2,
 }
+let scheduleRows = []
 const events = [],
   problems = []
 try {
@@ -116,6 +118,10 @@ try {
         row.revision += '1'
         row.mark = body.mark
         return send(row)
+      case 'screenshot':
+        return send({
+          image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pZkAAAAASUVORK5CYII=',
+        })
       case 'records':
         return send({
           rows: body.q === 'abc' ? [] : body.view === 'runs' ? data : [row],
@@ -139,6 +145,8 @@ try {
         })
       case 'desktop':
         return send({ opened: true })
+      case 'schedules':
+        return send({ items: scheduleRows })
       case 'schedule':
         return send({ state: 'waiting', message: '已添加' })
       case 'scan':
@@ -180,6 +188,35 @@ try {
   const record = loc('[data-execution=a1]')
   await record.waitFor()
   await shot('errors')
+  // Visibility alone does not prove that a native modal receives pointer input.
+  const viewer = loc('dialog[open]:has(> section > .live-zoom)')
+  const detailDialog = loc('dialog[open]:has(> section > .live-detail)')
+  const assertFront = async () => {
+    await viewer.locator('img').waitFor()
+    assert.equal(await loc('dialog[open]').count(), 2)
+    assert.ok(await viewer.evaluate((el) => el.contains(document.activeElement)))
+    assert.ok(
+      await viewer.evaluate((el) => el.contains(document.elementFromPoint(innerWidth / 2, innerHeight / 2))),
+      'The enlarged screenshot must be above execution details',
+    )
+  }
+  const direct = record.getByTitle('查看异常截图')
+  for (const [width, height] of [[1908, 918], [1475, 724], [1154, 724], [390, 724]]) {
+    await page.setViewportSize({ width, height })
+    const from = events.length
+    await direct.click()
+    await assertFront()
+    if (width === 1908 || width === 1154) await viewer.getByTitle('关闭').click()
+    else await page.keyboard.press('Escape')
+    await viewer.waitFor({ state: 'detached' })
+    await detailDialog.locator('img').first().waitFor()
+    assert.ok(await detailDialog.evaluate((el) => el.contains(document.activeElement)))
+    assert.equal(events.slice(from).filter((e) => e.endpoint === 'screenshot').length, 1)
+    await page.keyboard.press('Escape')
+    await detailDialog.waitFor({ state: 'detached' })
+    assert.ok(await direct.evaluate((el) => el === document.activeElement))
+  }
+  await page.setViewportSize({ width: 1154, height: 724 })
   const retryOrder = ['立即重试', '空闲后重试', '定时重试']
   const options = loc('dialog[open] .schedule-kinds button')
   await record.getByText('重试', { exact: true }).click()
@@ -205,6 +242,12 @@ try {
   await page.keyboard.press('Control+z')
   await record.locator('.badge').getByText('待处理', { exact: true }).waitFor()
   await record.getByText('详情', { exact: true }).click()
+  await loc('.live-detail img').waitFor()
+  assert.deepEqual(events.findLast((e) => e.endpoint === 'screenshot').body, { id: 'a1' })
+  await loc('.live-detail img').click()
+  await assertFront()
+  await page.keyboard.press('Escape')
+  await loc('.live-zoom').waitFor({ state: 'hidden' })
   assert.ok((await loc('dialog[open]').innerText()).includes('定位导出'))
   await page.keyboard.press('Escape')
   await btn('显示列').click()
@@ -216,6 +259,41 @@ try {
   await record.getByText('异常重试').click()
   await btn('取消').click()
   assert.ok(!events.some((x) => x.endpoint === 'action'))
+  const scheduleCount = events.filter((e) => ['action', 'schedule'].includes(e.endpoint)).length
+  const created = Date.now() - 120000
+  const executionItem = (ticket, status, active = false) => ({
+    ticket,
+    uid: row.id,
+    kind: 'idle',
+    name: row.name,
+    machine: row.robot,
+    state: 'accepted',
+    created,
+    due: created,
+    note: '请同步核对结果',
+    execution: { status, active, sent: created, start: created + 1000, end: active ? 0 : created + 62000 },
+  })
+  scheduleRows = [executionItem('newer', '运行中', true), executionItem('older', '运行失败')]
+  await btn('定时管理').click()
+  const cards = loc('dialog[open] .schedule-item')
+  await cards.first().getByText('运行中', { exact: true }).waitFor()
+  assert.equal(await cards.getByText('已受理', { exact: true }).count(), 2)
+  assert.ok((await cards.last().innerText()).includes('运行失败'))
+  assert.ok(!(await cards.last().innerText()).includes('请同步核对结果'))
+  for (const width of [1475, 1154, 960, 390]) {
+    await page.setViewportSize({ width, height: 724 })
+    assert.ok(await cards.first().evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+  }
+  await page.setViewportSize({ width: 1154, height: 724 })
+  scheduleRows[0] = executionItem('newer', '运行成功')
+  await btn('刷新运行状态').click()
+  await cards.first().getByText('运行成功', { exact: true }).waitFor()
+  assert.ok((await cards.first().innerText()).includes('耗时 1 分 1 秒'))
+  assert.ok((await cards.last().innerText()).includes('运行失败'))
+  assert.ok(events.some((e) => e.endpoint === 'schedules' && e.body.refresh))
+  assert.equal(events.filter((e) => ['action', 'schedule'].includes(e.endpoint)).length, scheduleCount)
+  await page.keyboard.press('Escape')
+  scheduleRows = []
   await record.getByText('定时', { exact: true }).click()
   assert.deepEqual(await options.allTextContents(), ['定时重试', '空闲后重试', '定时再次执行'])
   assert.equal(await options.nth(1).getAttribute('aria-pressed'), 'true')

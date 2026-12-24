@@ -6,6 +6,8 @@ async function consoleRead(task) {
   const detail = "/api/dispatch/v2/schedule/detail";
   const history = "/api/dispatch/v3/scene/inst/page";
   const jobs = "/api/dispatch/v2/scene/inst/job/routine/view";
+  const patrol = task.channel === "patrol";
+  if (patrol && ![history, jobs].includes(path)) return {code:"invalid"};
   const keys = new Map([[detail, "scheduleUuid"], ["/api/dispatch/v3/scene/inst/process/detail", "sceneInstUuid"],
     ["/api/dispatch/v5/inst/query/process/detail", "instUuid"]]);
   const uuid = x => typeof x === "string" && /^[0-9a-f-]{36}$/i.test(x);
@@ -156,6 +158,34 @@ async function consoleRead(task) {
     } else {
       result.page = {total:body.page?.total};
       if (!Array.isArray(data) || data.length > payload.size || !Number.isSafeInteger(result.page.total)) return invalid;
+      if (patrol) {
+        // Keep the signed patrol projection independent from plan evidence.
+        // Omit input parameters, links, full logs, screenshots and retry chains.
+        result.data = data.map(row => {
+          if (path === history) return pick(row, "uuid sceneName taskName scheduleUuid createTime sourceType");
+          const run = pick(row, "jobUuid sceneInstUuid robotUuid robotName robotClientUuid robotClientName jobStatus status startTime endTime createTime triggerTime taskName sceneName scheduleUuid");
+          // Only strip a leading execution ID when it belongs to this exact row.
+          // Scan the remaining first line before truncating or returning anything.
+          const raw = [row.jobRemark, row.remark, row.errorMessage, row.errorMsg]
+            .find(value => typeof value === "string" && value.trim());
+          if (raw) {
+            let text = raw.slice(0,2048).trimStart();
+            const marker = /^(?:【([a-f0-9-]{36})】|\[([a-f0-9-]{36})\])/i.exec(text);
+            if (marker) {
+              const id = marker[1] || marker[2];
+              if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id) ||
+                  id.toLowerCase() !== String(row.jobUuid).toLowerCase()) return run;
+              text = text.slice(marker[0].length).trimStart();
+            }
+            const summary = text.split(/[\r\n\u2028\u2029]/,1)[0].trim();
+            if (summary && !/(?:authorization|cookie|password|passwd|secret|token|api[ _-]?key|access[ _-]?key|口令|密码|密钥|令牌|(?:Bearer|Basic)\s|https?:|:\/\/|[a-z]:\\|\\\\|[a-z0-9_+/=-]{24,})/i.test(summary)) {
+              run.remark = summary.slice(0,350);
+            }
+          }
+          return run;
+        });
+        return result;
+      }
       result.data = data.map(row => path === list ? pick(row,"uuid name") : evidence(row,
         path === history ? "uuid sceneName taskName sourceType sourceUuid scheduleUuid status createTime updateTime executeScope"
           : "jobUuid sceneInstUuid robotUuid slotUuid jobStatus startTime endTime"));

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
   Columns3,
   Copy,
@@ -77,7 +77,8 @@ export function Dialog({
   wide?: boolean
 }) {
   const ref = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
+  // Close while still attached so native focus restoration can find the opener.
+  useLayoutEffect(() => {
     const d = ref.current!
     d.showModal()
     return () => d.close()
@@ -85,9 +86,11 @@ export function Dialog({
   return (
     <dialog
       ref={ref}
+      aria-label={title}
       className={'popup live-dialog' + (wide ? ' live-wide' : '')}
       onCancel={(e) => {
         e.preventDefault()
+        e.stopPropagation()
         close()
       }}
       onClick={(e) => {
@@ -169,23 +172,31 @@ function Detail({
   close,
   notify,
   analyze,
+  showImage,
 }: {
   row: Row
   close: () => void
   notify: Shared['notify']
   analyze: () => void
+  showImage: boolean
 }) {
   const [image, picture] = useState(''),
-    [zoom, expand] = useState(false),
+    [zoom, expand] = useState(showImage),
     [issue, fail] = useState('')
+  const [attempt, retry] = useState(0)
   useEffect(() => {
-    if (row.hasScreenshot)
-      api<{ image: string }>('screenshot', { id: row.id }).then(
-        (v) => picture(v.image),
-        (e) => fail(e.message),
-      )
-  }, [row])
-  return (
+    if (!row.hasScreenshot) return
+    let active = true
+    fail('')
+    api<{ image: string }>('screenshot', { id: row.id }).then(
+      (v) => { if (active) picture(v.image) },
+      () => { if (active) fail('截图读取失败') },
+    )
+    return () => { active = false }
+  }, [row.id, row.hasScreenshot, attempt])
+  // Mount as siblings in opening order. A nested dialog would call showModal
+  // before its parent when the list opens both in the same render.
+  const detail = (
     <Dialog title="执行详情" close={close} wide>
       <div className="dialogtext live-detail">
         <h2>
@@ -213,10 +224,14 @@ function Detail({
             <h3>异常截图</h3>
             {image ? (
               <button title="点击查看原图" onClick={() => expand(true)}>
-                <img src={image} alt="当前执行异常截图" />
+                <img src={image} alt="当前执行异常截图" onError={() => {
+                    fail('截图读取失败')
+                    picture('')
+                  }} />
               </button>
             ) : (
-              <small>{issue || '读取中…'}</small>
+              issue ? <button className="link" onClick={() => retry(attempt + 1)}>{issue}，重新加载</button>
+                      : <small role="status">正在读取截图…</small>
             )}
           </>
         )}
@@ -232,14 +247,25 @@ function Detail({
           </>
         )}
       </div>
+    </Dialog>
+  )
+  return (
+    <>
+      {detail}
       {zoom && (
         <Dialog title="异常截图" close={() => expand(false)} wide>
           <div className="live-zoom">
-            <img src={image} alt="异常截图原图" />
+            {image ? (
+              <img src={image} alt="异常截图原图" />
+            ) : issue ? (
+              <button className="link" onClick={() => retry(attempt + 1)}>{issue}，重新加载</button>
+            ) : (
+              <small role="status">正在读取截图…</small>
+            )}
           </div>
         </Dialog>
       )}
-    </Dialog>
+    </>
   )
 }
 async function copy(text: string, notify: Shared['notify']) {
@@ -280,6 +306,7 @@ export function RecordList({
   const [query, set] = useState(seed),
     [columns, choose] = useState(false),
     [detail, show] = useState<Row>(),
+    [showImage, openImage] = useState(false),
     [op, act] = useState<{ action: LiveAction; row?: Row }>(),
     [pending, wait] = useState(''),
     [loops, preview] = useState<{ count: number; revision: string }>()
@@ -393,6 +420,7 @@ export function RecordList({
   }
   const action = (action: LiveAction, row?: Row) => {
     show(undefined)
+    openImage(false)
     act({ action, row })
   }
   const shown = (r: Row) => {
@@ -452,7 +480,13 @@ export function RecordList({
                 {r.summary || '暂无错误摘要'}
               </button>
               {r.hasScreenshot && (
-                <button title="查看异常截图" onClick={() => show(r)}>
+                <button
+                  title="查看异常截图"
+                  onClick={() => {
+                    openImage(true)
+                    show(r)
+                  }}
+                >
                   <ImageIcon size={15} />
                 </button>
               )}
@@ -824,8 +858,13 @@ export function RecordList({
       )}
       {detail && (
         <Detail
+          key={detail.id}
           row={detail}
-          close={() => show(undefined)}
+          showImage={showImage}
+          close={() => {
+            openImage(false)
+            show(undefined)
+          }}
           notify={notify}
           analyze={() => action('analyze', detail)}
         />

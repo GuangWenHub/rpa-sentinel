@@ -22,7 +22,7 @@ async function signedJob() {
   if (!await crypto.subtle.verify({name:"ECDSA", hash:"SHA-256"},key,decode(envelope.signature),
       new TextEncoder().encode(envelope.message))) throw Error("pair");
   const task = JSON.parse(envelope.message);
-  if (task.challenge !== challenge) throw Error("pair");
+  if (task.challenge !== challenge || (task.channel || "plans") !== "plans") throw Error("pair");
   return task;
 }
 
