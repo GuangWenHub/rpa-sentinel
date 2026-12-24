@@ -55,6 +55,28 @@ vm.runInContext(load("reader.js")+"\n"+load("manager.js"),env);
   grant="";
   assert.equal((await read(list)).code,"401");
   grant="synthetic-c";
+  const patrolRead={channel:"patrol",path:prefix+"v2/scene/inst/job/routine/view",payload:{
+    page:1,size:100,createTimeBegin:"2026-01-01 00:00:00",createTimeEnd:"2026-01-01 01:00:00"}};
+  for (const [text, expected] of [
+    ['【'+id+'】校验失败，行号 7','校验失败，行号 7'],
+    ['\n ['+id+']\r\n  数据异常\npassword=hidden','数据异常'],
+    ['【'+id.slice(0,-1)+'2】其他执行',undefined],
+    ['【'+id+'】token=hidden',undefined],
+    ['【'+id+'】打开 https://example.invalid/hidden',undefined],
+    ['【'+id+'】'+('a'.repeat(32)),undefined],
+    ['【'+id+'】读取 C:\\hidden',undefined],
+    ['【'+id+'】',undefined],
+    ['【'+id+'】'+'错'.repeat(500),'错'.repeat(350)],
+  ]) {
+    output=[{jobUuid:id, jobRemark:text, robotParams:"hidden",screenshotUrl:"hidden",jobStatus:"error"}];
+    const projected=await read(patrolRead);
+    assert.equal(projected.data[0].remark,expected);
+    assert(!JSON.stringify(projected).includes("hidden"));
+  }
+  output=[{jobUuid:id,jobRemark:" ",remark:"【"+id+"】备用文本"}];
+  assert.equal((await read(patrolRead)).data[0].remark,"备用文本");
+  assert(!JSON.stringify(await read({...patrolRead,channel:"plans"})).includes("备用文本"));
+  assert.equal((await read({...list,channel:"patrol"})).code,"invalid");
   output={sceneInstUuid:id,children:[{jobUuid:"j",remark:"重试-运行结束",log:"do-not-export"}]};
   const probe={path:prefix+"v3/scene/inst/process/detail",query:{sceneInstUuid:id}};
   const detail=(await read(probe)).data;

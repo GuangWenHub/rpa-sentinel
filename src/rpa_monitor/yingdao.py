@@ -5,8 +5,10 @@ import json
 import re
 from time import monotonic
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, build_opener, urlopen as open_screenshot
+from tempfile import NamedTemporaryFile
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, build_opener
 from .config import SCREENSHOT_DIR, env
 from .plan_timeout import BASE, NoRedirect
 from .rules import normalize_job
@@ -14,6 +16,17 @@ from .rules import normalize_job
 
 urlopen = build_opener(NoRedirect).open
 TRANSIENT_HTTP = {408, 500, 502, 503, 504}
+
+
+SCREENSHOT_FIELDS = ("errorScreenshot", "screenshotUrl", "errorScreenshotUrl", "imageUrl", "screenshots")
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+
+def without_image_links(job):
+    """Signed links are transient. Only a local path belongs in the execution cache."""
+    for key in SCREENSHOT_FIELDS:
+        job.pop(key, None)
+    return job
 
 
 STATUS_CN = {
@@ -213,7 +226,34 @@ class YingdaoClient:
 
     def download_screenshot(self, url: str, job_uuid: str) -> str:
         if not url: return ""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", job_uuid):
+            raise ValueError("截图标识无效")
+        try:
+            target = urlsplit(url)
+            if (target.scheme != "https" or target.port not in (None, 443) or target.username is not None
+                    or not re.fullmatch(r"(?:[a-z0-9-]+\.)*yingdao\.com|[a-z0-9-]+\.oss-cn-[a-z0-9-]+\.aliyuncs\.com",
+                                        target.hostname or "")):
+                raise ValueError
+            # The same no-redirect opener as the API, without any API headers.
+            with urlopen(Request(url, headers={"User-Agent": "RPA-Monitor/2.0"}), timeout=12) as response:
+                if response.getcode() != 200:
+                    raise ValueError
+                data = response.read(MAX_IMAGE_BYTES + 1)
+        except Exception:
+            raise ValueError("影刀截图下载失败") from None
+        png = data.startswith(b"\x89PNG\r\n\x1a\n") and data.endswith(b"IEND\xaeB\x60\x82")
+        jpeg = data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9")
+        if len(data) > MAX_IMAGE_BYTES or not (png or jpeg):
+            raise ValueError("截图不是受支持的 PNG 或 JPEG，或超过 8 MiB")
+        if SCREENSHOT_DIR.resolve(strict=True) != SCREENSHOT_DIR.parent.resolve() / SCREENSHOT_DIR.name:
+            raise ValueError("截图目录无效")
         path = SCREENSHOT_DIR / f"{job_uuid}.png"
-        req = Request(url, headers={"User-Agent": "RPA-Monitor/2.0"})
-        with open_screenshot(req, timeout=45) as response: path.write_bytes(response.read())
+        with NamedTemporaryFile(dir=SCREENSHOT_DIR, delete=False) as pending:
+            temporary = Path(pending.name)
+            try:
+                pending.write(data)
+                pending.close()
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
         return str(path)

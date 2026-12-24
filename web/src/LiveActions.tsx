@@ -9,7 +9,7 @@ const ops = {
     title: '定时重试',
     immediate: '异常重试',
     icon: Clock3,
-    description: '使用影刀重试接口提交原异常。受理后请同步执行结果。',
+    description: '使用影刀重试接口提交原异常。可在定时管理查看本次运行结果。',
   },
   idle: {
     title: '空闲后重试',
@@ -52,6 +52,15 @@ type Item = {
   due: number
   state: keyof typeof phases
   note: string
+  execution?: {
+    status: string
+    sent?: number
+    start?: number
+    end?: number
+    target?: string
+    warning?: string
+    active?: boolean
+  }
 }
 type Result = { state?: Item['state']; message: string; summary?: string; suggestions?: string[] }
 type Props = {
@@ -92,6 +101,34 @@ function RetryMode({ mode, choose }: { mode: Mode; choose: (mode: Mode) => void 
   )
 }
 
+const resultColors: Record<string, string> = {
+  运行成功: 'green',
+  运行失败: 'red',
+  已停止: 'gray',
+  等待调度: 'blue',
+  运行中: 'blue',
+  停止中: 'amber',
+}
+const withSeconds = (time: number) => stamp(time) + ':' + String(new Date(time).getSeconds()).padStart(2, '0')
+
+function ExecutionNote({ item }: { item: Item }) {
+  const info = item.execution
+  if (!info) return <p className="schedule-note">{item.note}</p>
+  const duration = info.start && info.end ? Math.floor((info.end - info.start) / 1000) : null
+  return (
+    <div className="schedule-note">
+      {info.sent && <span>提交 {withSeconds(info.sent)}</span>}
+      {!!info.start && <span> · 开始 {withSeconds(info.start)}</span>}
+      {!!info.end && <span> · 结束 {withSeconds(info.end)}</span>}
+      {duration !== null && duration >= 0 && (
+        <span> · 耗时 {Math.floor(duration / 60)} 分 {duration % 60} 秒</span>
+      )}
+      {info.target && info.target !== item.uid && <p>新执行 ID {info.target}</p>}
+      {info.warning && <p role="status">{info.warning}</p>}
+    </div>
+  )
+}
+
 function History({
   api,
   refresh,
@@ -105,20 +142,41 @@ function History({
   const [problem, report] = useState('')
   const [busy, wait] = useState(false)
   const [generation, reload] = useState(0)
+  const [syncing, setSyncing] = useState(false)
   useEffect(() => {
     let live = true
-    api<{ items: Item[] }>('schedules', {})
-      .then((r) => {
-        if (live) {
-          setItems(r.items)
-          report('')
+    let timer: number
+    async function load(check: boolean) {
+      if (!live) return
+      if (document.hidden) {
+        timer = window.setTimeout(() => void load(true), 15000)
+        return
+      }
+      setSyncing(true)
+      try {
+        const response = await api<{ items: Item[] }>('schedules', { refresh: check })
+        if (!live) return
+        setItems(response.items)
+        report('')
+        // Render local evidence first. Only check unresolved submissions on demand.
+        if (!check && response.items.some((i) => i.execution?.active)) {
+          timer = window.setTimeout(() => void load(true), 0)
+        } else if (response.items.some((i) => i.execution?.active || i.state === 'waiting')) {
+          timer = window.setTimeout(() => void load(true), 15000)
         }
-      })
-      .catch((e) => {
-        if (live) report(e.message)
-      })
+      } catch (e) {
+        if (live) {
+          report((e as Error).message)
+          timer = window.setTimeout(() => void load(true), 15000)
+        }
+      } finally {
+        if (live) setSyncing(false)
+      }
+    }
+    void load(generation > 0)
     return () => {
       live = false
+      window.clearTimeout(timer)
     }
   }, [generation])
   async function cancel(ticket: string) {
@@ -139,12 +197,17 @@ function History({
       <div className="schedule-toolbar">
         <div className="schedule-line">
           <strong>待触发 {items?.filter((i) => i.state === 'waiting').length ?? '—'}</strong>
-          <button className="btn" title="读取本机最新预约与操作记录" onClick={() => reload((v) => v + 1)}>
-            刷新记录
+          <button
+            className="btn"
+            title="读取最新预约，核对尚未结束的执行。不会重试任务"
+            disabled={syncing || busy}
+            onClick={() => reload((v) => v + 1)}
+          >
+            {syncing ? '核对中…' : '刷新运行状态'}
           </button>
         </div>
         <p>
-          显示本机最近 150 条操作，待触发项优先。关闭网页后仍由哨兵处理。关机或长时间错过的定时操作不会补发。
+          最近 150 条操作，待触发项优先。已受理表示影刀已接收请求。窗口可见时每 15 秒更新未完成项。
         </p>
         {problem && <p role="alert">{problem}</p>}
       </div>
@@ -159,20 +222,25 @@ function History({
                   <op.icon size={15} />
                   {scheduled ? op.title : op.immediate}
                 </div>
-                <span
-                  className={
-                    'badge ' +
-                    (i.state === 'waiting'
-                      ? 'blue'
-                      : i.state === 'accepted'
-                        ? 'green'
-                        : i.state === 'cancelled'
+                <div className="schedule-results">
+                  <span
+                    className={
+                      'badge ' +
+                      (i.state === 'waiting'
+                        ? 'blue'
+                        : i.state === 'accepted' || i.state === 'cancelled'
                           ? 'gray'
                           : 'amber')
-                  }
-                >
-                  {phases[i.state]}
-                </span>
+                    }
+                  >
+                    {phases[i.state]}
+                  </span>
+                  {i.execution && (
+                    <span className={'badge ' + (resultColors[i.execution.status] || 'amber')}>
+                      {i.execution.status}
+                    </span>
+                  )}
+                </div>
               </div>
               <strong>{i.name}</strong>
               <p>
@@ -195,7 +263,7 @@ function History({
                   </button>
                 )}
               </div>
-              <p className="schedule-note">{i.note}</p>
+              <ExecutionNote item={i} />
             </article>
           )
         })}

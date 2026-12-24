@@ -180,6 +180,27 @@
   color: var(--blue);
   font-weight: 550;
 }
+.schedule-item .schedule-results {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.schedule-item .schedule-line:first-child {
+  flex-wrap: wrap;
+}
+.schedule-item div.schedule-note {
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.schedule-item div.schedule-note span {
+  white-space: nowrap;
+}
+.schedule-item div.schedule-note [role='status'] {
+  color: var(--amber, var(--muted));
+}
 .schedule-item .schedule-line + strong {
   margin-top: 3px;
 }
