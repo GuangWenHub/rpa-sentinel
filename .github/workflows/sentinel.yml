@@ -2,6 +2,7 @@ name: Sentinel PR
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -33,6 +34,10 @@ jobs:
           package-manager-cache: false
       - name: Check tracked files and guard fixtures
         run: python -B -I -S scripts/check_source.py --self-test
+      - name: Match the Windows business calendar used by the date fixtures
+        run: |
+          Set-TimeZone -Id 'China Standard Time'
+          if ((Get-TimeZone).Id -ne 'China Standard Time') { throw 'Wrong test time zone' }
       - name: Verify isolation
         run: python -B -I -S tests/run_isolated.py --check
       - name: Run isolated regression tests

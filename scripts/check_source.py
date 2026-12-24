@@ -1,10 +1,11 @@
 """Check Sentinel publication boundaries without printing matched secret material."""
 from pathlib import Path, PurePosixPath
+import argparse
 import re
 import subprocess
 import sys
 
-BLOCKED = {".env", "desktop.pub", "monitor_config.json", "monitor_state.json", "run_records.json",
+BLOCKED = {".env", "desktop.pub", "monitor_config.json", "monitor_state.json", "monitor_status.json", "roster_cache.json", "run_records.json",
            "data", "screenshots", "回收站", "node_modules", "dist", ".venv", "__pycache__"}
 SUFFIXES = {".db", ".sqlite", ".sqlite3", ".ndjson", ".log", ".pem", ".key", ".pfx", ".pyc",
             ".png", ".jpg", ".jpeg", ".webp", ".zip", ".bundle", ".bak"}
@@ -48,12 +49,28 @@ def self_test():
 
 
 def main():
-    if "--self-test" in sys.argv:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--since", help="also check intermediate commits after this base revision")
+    args = parser.parse_args()
+    if args.self_test:
         self_test()
     # Scan indexed bytes, never local configuration, generated builds or ignored data.
     entries = subprocess.check_output(["git", "ls-files", "--stage", "-z"]).split(b"\0")
+    if args.since:
+        base = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", args.since + "^{commit}"]
+        ).decode("ascii").strip()
+        subprocess.run(["git", "merge-base", "--is-ancestor", base, "HEAD"], check=True)
+        for rev in subprocess.check_output(["git", "rev-list", base + "..HEAD"]).splitlines():
+            tree = subprocess.check_output(["git", "ls-tree", "-rz", rev.decode("ascii")])
+            for item in filter(None, tree.split(b"\0")):
+                meta, path = item.split(b"\t", 1)
+                mode, _kind, oid = meta.split()
+                entries.append(mode + b" " + oid + b" 0\t" + path)
+    unique = set(filter(None, entries))
     failures = []
-    for entry in filter(None, entries):
+    for entry in sorted(unique):
         meta, name = entry.split(b"\t", 1)
         mode, oid, stage = meta.split()
         path = name.decode("utf8")
@@ -64,8 +81,8 @@ def main():
         failures.extend((path, label) for label in problems(path, raw))
     for path, issue in failures:
         print(f"{ascii(path)}: {issue}")
-    print(f"Checked {len(entries)-1} indexed files, {len(failures)} findings.")
-    return int(bool(failures) or len(entries) < 2)
+    print(f"Checked {len(unique)} file versions, {len(failures)} findings.")
+    return int(bool(failures) or not unique)
 
 
 if __name__ == "__main__":
