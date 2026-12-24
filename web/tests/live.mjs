@@ -217,6 +217,26 @@ try {
     assert.ok(await direct.evaluate((el) => el === document.activeElement))
   }
   await page.setViewportSize({ width: 1154, height: 724 })
+  const retryOrder = ['立即重试', '空闲后重试', '定时重试']
+  const options = loc('dialog[open] .schedule-kinds button')
+  await record.getByText('重试', { exact: true }).click()
+  assert.deepEqual(await options.allTextContents(), retryOrder)
+  assert.equal(await options.first().getAttribute('aria-pressed'), 'true')
+  await btn('取消').click()
+  await record.getByRole('button', { name: '定时重试', exact: true }).click()
+  assert.deepEqual(await options.allTextContents(), retryOrder)
+  assert.equal(await options.nth(1).getAttribute('aria-pressed'), 'true')
+  assert.equal(await loc('.schedule-submit').innerText(), '添加空闲后重试')
+  assert.equal(await page.getByLabel('延迟分钟', { exact: true }).count(), 0)
+  await options.last().click()
+  await page.getByLabel('延迟分钟', { exact: true }).fill('22')
+  await btn('取消').click()
+  assert.ok(!events.some((x) => x.endpoint === 'schedule'))
+  await record.getByRole('button', { name: '定时重试', exact: true }).click()
+  await btn('添加空闲后重试').click()
+  await loc('dialog[open]').waitFor({ state: 'hidden' })
+  const idle = events.find((x) => x.endpoint === 'schedule').body
+  assert.ok(idle.id === row.id && idle.confirmed && idle.kind === 'idle' && !idle.time)
   await record.getByText('已解决', { exact: true }).click()
   await loc('.live-muted .badge').waitFor()
   await page.keyboard.press('Control+z')
@@ -275,6 +295,8 @@ try {
   await page.keyboard.press('Escape')
   scheduleRows = []
   await record.getByText('定时', { exact: true }).click()
+  assert.deepEqual(await options.allTextContents(), ['定时重试', '空闲后重试', '定时再次执行'])
+  assert.equal(await options.nth(1).getAttribute('aria-pressed'), 'true')
   await btn('定时重试').click()
   await page.getByLabel('延迟分钟', { exact: true }).fill('20')
   await loc('.schedule-submit').click()
@@ -284,7 +306,7 @@ try {
       (x) =>
         x.endpoint === 'schedule' &&
         x.body.id === 'a1' &&
-        x.body.time.delay === '20' &&
+        x.body.time?.delay === '20' &&
         x.body.kind === 'retry' &&
         x.body.confirmed,
     ),
