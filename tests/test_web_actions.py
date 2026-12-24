@@ -142,6 +142,158 @@ class LiveActionTests(unittest.TestCase):
         self.assertIsNone(self.web.tick())
         self.assertFalse(self.client.mock_calls)
 
+    def partial_run(self, *missing):
+        self.job.update(startTime="2025-01-01 08:00:00", endTime="2025-01-01 08:01:00")
+        self.detail.update(self.job)
+        for key in missing:
+            del self.job[key]
+        self.save()
+
+    def test_idle_binds_partial_execution_across_restart_and_local_refresh(self):
+        self.partial_run("robotUuid")
+        originals = {p: p.read_bytes() for p in self.root.iterdir()}
+        body = self.body("idle")
+        result = self.web.handle("schedule", body)
+        self.assertEqual(result["state"], "waiting")
+        self.client.query_job.assert_called_once_with("run")
+        self.client.retry_job.assert_not_called()
+        for path, data in originals.items():
+            self.assertEqual(path.read_bytes(), data)
+        self.assertTrue(actions.reserved_for_manual(self.job))
+        with self.assertRaises(ValueError):
+            self.web.handle("schedule", self.body("idle"))
+        self.client.query_job.assert_called_once()
+        self.machine["status"] = "running"
+        self.assertEqual(actions.WebActions().tick()["state"], "waiting")
+        self.client.query_job.assert_called_once()
+        # A later list response can supply the missing field without changing the attempt.
+        earlier = dict(self.job)
+        self.job["robotUuid"] = "app"
+        self.save()
+        self.machine.update(status="idle", jobUuid="run")
+        self.clock += 30000
+        self.assertEqual(actions.WebActions().tick()["state"], "accepted")
+        self.assertTrue(actions.reserved_for_manual(earlier))
+        self.assertTrue(actions.reserved_for_manual(self.job))
+        self.assertFalse(actions.reserved_for_manual(dict(earlier, endTime="2025-01-02 08:01:00")))
+        self.assertIsNone(self.web.tick())
+        self.client.retry_job.assert_called_once_with("run")
+        self.assertNotIn("value-only", str(self.history()))
+
+    def test_idle_retained_reference_requires_terminal_same_machine_and_empty_queue(self):
+        self.partial_run("robotUuid", "robotClientUuid")
+        self.machine["jobUuid"] = "previous"
+        self.web.handle("schedule", self.body("idle"))
+        previous = dict(self.detail, jobUuid="previous", status="finish")
+        self.client.query_job.side_effect = lambda uid: self.detail if uid == "run" else previous
+        for change in ({"status": "running"}, {"status": "stopping"}, {"status": "waiting"},
+                       {"status": "unknown"}, {"robotClientUuid": "other"}, {"jobUuid": "other"},
+                       {"endTime": None}, {"endTime": "invalid"}, {"endTime": "2099-01-01 00:00:00"}):
+            previous = {**self.detail, "jobUuid": "previous", "status": "finish", **change}
+            self.assertEqual(self.web.tick()["state"], "waiting")
+            self.clock += 30000
+        previous = dict(self.detail, jobUuid="previous", status="error")
+        self.queue = {"hasData": False, "dataList": [{"status": "waiting"}]}
+        self.assertEqual(self.web.tick()["state"], "waiting")
+        self.client.retry_job.assert_not_called()
+        self.clock += 30000
+        self.queue["dataList"] = []
+        self.assertEqual(self.web.tick()["state"], "accepted")
+        self.client.retry_job.assert_called_once_with("run")
+
+    def test_partial_identity_rejected_before_booking_on_incomplete_or_conflicting_detail(self):
+        self.partial_run("robotUuid")
+        for update in ({"status": "finish"}, {"jobUuid": "other"}, {"robotUuid": None},
+                       {"robotClientUuid": "other"}, {"robotUuid": " "},
+                       {"startTime": None}, {"endTime": "2025-01-01 08:03:00"}):
+            self.client.query_job.side_effect = lambda uid: {**self.detail, **update}
+            with self.assertRaises(ValueError):
+                self.web.handle("schedule", self.body("idle"))
+        self.client.query_job.side_effect = TimeoutError("private")
+        with self.assertRaisesRegex(ValueError, "影刀 API") as caught:
+            self.web.handle("schedule", self.body("idle"))
+        self.assertNotIn("private", str(caught.exception))
+        self.record["job"] = dict(self.job, robotUuid="conflicting")
+        self.save()
+        self.client.query_job.side_effect = lambda uid: self.detail
+        with self.assertRaises(ValueError):
+            self.web.handle("schedule", self.body("idle"))
+        self.assertFalse(self.history())
+        self.client.retry_job.assert_not_called()
+
+    def test_retry_rechecks_partial_binding_before_sending(self):
+        self.partial_run("robotUuid")
+        self.web.handle("schedule", self.body("idle"))
+        self.detail["robotUuid"] = "different"
+        self.assertEqual(actions.WebActions().tick()["state"], "skipped")
+        self.detail["robotUuid"] = "app"
+        self.web.handle("schedule", self.body("idle"))
+        self.job["robotUuid"] = "different"
+        self.save()
+        self.assertEqual(self.web.tick()["state"], "skipped")
+        self.client.retry_job.assert_not_called()
+
+    def test_partial_idle_batch_waits_after_first_acceptance(self):
+        self.partial_run("robotUuid")
+        self.machine["jobUuid"] = "run-0"
+        self.create_batch("idle", 2)
+        self.web.tick()
+        self.client.retry_job.assert_called_once()
+        self.assertEqual(sorted(i["state"] for i in self.history()), ["accepted", "waiting"])
+
+    def test_missing_timestamps_or_local_identity_conflict_do_not_book(self):
+        self.partial_run("robotUuid")
+        self.job.pop("startTime")
+        self.save()
+        with self.assertRaises(ValueError):
+            self.web.handle("schedule", self.body("idle"))
+        self.job["startTime"] = self.detail["startTime"]
+        self.record["job"] = dict(self.job, robotClientUuid="other")
+        self.save()
+        with self.assertRaises(ValueError):
+            self.web.handle("schedule", self.body("idle"))
+        self.assertFalse(self.client.mock_calls)
+        self.assertFalse(self.history())
+
+    def test_partial_run_timed_retry_checks_live_execution_at_due_time(self):
+        self.partial_run("robotClientUuid")
+        self.web.handle("schedule", self.body())
+        self.assertIsNone(self.web.tick())
+        self.clock += 600000
+        self.assertEqual(actions.WebActions().tick()["state"], "accepted")
+        self.client.retry_job.assert_called_once_with("run")
+
+    def test_partial_run_immediate_retry_rejects_change_during_lookup(self):
+        self.partial_run("robotUuid")
+        def changed(uid):
+            self.record["handlingStatus"] = "resolved"
+            self.save()
+            return self.detail
+        self.client.query_job.side_effect = changed
+        with self.assertRaises(ValueError):
+            self.web.handle("action", self.body())
+        self.client.retry_job.assert_not_called()
+        self.assertFalse(self.history())
+
+    def test_partial_immediate_retry_timeout_does_not_repeat_after_identity_refresh(self):
+        self.partial_run("robotUuid")
+        self.client.retry_job.side_effect = TimeoutError("unknown")
+        self.assertEqual(self.web.handle("action", self.body())["state"], "unknown")
+        self.job.update(robotUuid="app")
+        self.save()
+        with self.assertRaises(ValueError):
+            self.web.handle("schedule", self.body("idle"))
+        self.client.retry_job.assert_called_once_with("run")
+
+    def test_idle_reference_query_failure_waits_without_resubmission(self):
+        self.machine["jobUuid"] = "previous"
+        self.web.handle("schedule", self.body("idle"))
+        self.client.query_job.side_effect = [self.detail, TimeoutError("secret")]
+        self.assertEqual(self.web.tick()["state"], "waiting")
+        self.clock += 86400001
+        self.assertEqual(self.web.tick()["state"], "skipped")
+        self.client.retry_job.assert_not_called()
+
     def test_idle_waits_for_empty_queue_and_uses_fresh_robot_state(self):
         self.machine["status"] = "running"
         self.web.handle("schedule", self.body("idle"))
