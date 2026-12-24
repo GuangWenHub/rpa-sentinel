@@ -74,6 +74,163 @@ class LiveActionTests(unittest.TestCase):
     def history(self):
         return self.web.handle("schedules", {})["items"]
 
+    def read_result(self, refresh=True):
+        result = self.web.handle("schedules", {"refresh": refresh})["items"][0]
+        self.assertEqual(result["state"], "accepted")
+        return result["execution"]
+
+    def time_at(self, seconds):
+        return datetime.fromtimestamp(self.clock / 1000 + seconds).isoformat()
+
+    def test_results_reject_original_failure_and_follow_live_state_to_success(self):
+        self.partial_run()
+        self.web.handle("action", self.body())
+        self.assertEqual(self.read_result()["status"], "待回传")
+        self.detail.update(status="waiting", startTime=None, endTime=None)
+        self.assertEqual(self.read_result()["status"], "等待调度")
+        self.detail.update(status="running", startTime=self.time_at(1))
+        self.assertEqual(self.read_result()["status"], "运行中")
+        self.detail.update(status="finish", endTime=self.time_at(47))
+        result = self.read_result()
+        self.assertEqual(result["status"], "运行成功")
+        self.assertEqual(result["end"] - result["start"], 46000)
+        self.client.query_job.reset_mock()
+        self.web = actions.WebActions()
+        self.detail["status"] = "error"
+        self.assertEqual(self.read_result()["status"], "运行成功")
+        self.client.query_job.assert_not_called()
+        self.client.retry_job.assert_called_once_with("run")
+        self.assertTrue(actions.reserved_for_manual(self.job))
+
+    def test_results_bind_returned_retry_id_and_keep_verified_state_on_error(self):
+        self.client.retry_job.return_value = {"newJobUuid": "child"}
+        self.web.handle("action", self.body())
+        self.detail.update(status="finish")
+        self.assertEqual(self.read_result()["status"], "待回传")
+        self.client.query_job.assert_called_with("child")
+        self.detail.update(jobUuid="child", robotUuid="changed")
+        self.assertEqual(self.read_result()["status"], "待回传")
+        self.detail.update(robotUuid="app", status="running", startTime=self.time_at(1))
+        self.assertEqual(self.read_result()["status"], "运行中")
+        self.client.query_job.side_effect = TimeoutError("private")
+        stale = self.read_result()
+        self.assertEqual(stale["status"], "运行中")
+        self.assertIn("读取失败", stale["warning"])
+        self.assertNotIn("private", str(stale))
+        self.client.retry_job.assert_called_once_with("run")
+
+    def test_results_accept_local_failure_and_do_not_refresh_terminal_again(self):
+        self.partial_run()
+        self.web.handle("action", self.body())
+        self.job.update(startTime=self.time_at(1), endTime=self.time_at(61))
+        self.save()
+        self.client.query_job.reset_mock()
+        self.assertEqual(self.read_result(False)["status"], "运行失败")
+        self.assertEqual(self.read_result()["status"], "运行失败")
+        self.client.query_job.assert_not_called()
+
+    def test_results_distinguish_two_legacy_idle_tickets_for_same_execution(self):
+        self.partial_run()
+        with closing(actions._connect()) as db, db:
+            for n in (0, 1):
+                created = self.clock + n * 600000
+                db.execute("INSERT INTO actions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (str(uuid4()), "run", "idle", "accepted", "one", "unit",
+                            "v", "e", created, created, 0, ""))
+        storage.write_json("retry_chains.json", {"run": {"history": [
+            {"mode": "manual", "job_uuid": "run", "submitted_at": self.time_at(40)},
+            {"mode": "manual", "job_uuid": "run", "submitted_at": self.time_at(640)}]}})
+        self.job.update(status="finish", startTime=self.time_at(643), endTime=self.time_at(660),
+                        failureEvents=[{"start": self.clock + 42000, "end": self.clock + 80000}])
+        self.save()
+        newer, older = [item["execution"] for item in self.history()]
+        self.assertEqual((newer["status"], older["status"]), ("运行成功", "运行失败"))
+        self.assertEqual(older["start"], self.clock + 42000)
+        self.assertEqual(newer["sent"], self.clock + 640000)
+        self.assertFalse(self.client.mock_calls)
+
+    def test_results_never_assume_later_success_for_prior_submission_or_other_uid(self):
+        self.partial_run()
+        self.web.handle("action", self.body())
+        storage.write_json("retry_chains.json", {"run": {"history": [
+            {"mode": "ai_auto", "job_uuid": "run", "submitted_at": self.time_at(40)}]}})
+        self.job.update(status="finish", startTime=self.time_at(41), endTime=self.time_at(65))
+        self.save()
+        self.client.query_job.reset_mock()
+        result = self.read_result()
+        self.assertFalse(result["active"])
+        self.assertIn("后续重试", result["warning"])
+        self.assertNotEqual(result["status"], "运行成功")
+        self.client.query_job.assert_not_called()
+
+    def test_results_for_stopped_and_independent_execution(self):
+        self.init("running")
+        self.web.handle("action", self.body("stop"))
+        self.detail.update(status="stopped", endTime=self.time_at(8))
+        self.assertEqual(self.read_result()["status"], "已停止")
+        self.init("finish")
+        self.clock += 50000
+        self.web.handle("action", self.body("again"))
+        self.detail.update(jobUuid="new-job", status="running", startTime=self.time_at(1))
+        result = self.read_result()
+        self.assertEqual(result["status"], "运行中")
+        self.client.query_job.assert_called_with("new-job")
+
+    def test_results_skip_ambiguous_legacy_retry_and_ignore_manual_resolution(self):
+        self.web.handle("action", self.body())
+        with closing(actions._connect()) as db, db:
+            db.execute("DELETE FROM action_results")
+        self.record["handlingStatus"] = "resolved"
+        self.save()
+        storage.write_json("retry_chains.json", {"run": {"history": [
+            {"mode": "manual", "job_uuid": "run", "submitted_at": self.time_at(1)},
+            {"mode": "manual", "job_uuid": "run", "submitted_at": self.time_at(2)}]}})
+        self.client.query_job.reset_mock()
+        self.assertEqual(self.read_result()["status"], "待核实")
+        self.client.query_job.assert_not_called()
+
+    def test_results_limit_online_refresh_and_rotate(self):
+        self.create_batch("retry", 5)
+        self.clock += 600000
+        self.web.tick()
+        self.client.query_job.reset_mock()
+        self.web.handle("schedules", {})
+        self.client.query_job.assert_not_called()
+        self.web.handle("schedules", {"refresh": True})
+        self.assertEqual(self.client.query_job.call_count, 4)
+        self.clock += 15000
+        self.web.handle("schedules", {"refresh": True})
+        self.assertEqual(len({c.args[0] for c in self.client.query_job.call_args_list}), 5)
+        self.assertEqual(self.client.retry_job.call_count, 5)
+
+    def test_results_require_fresh_evidence_for_timeout_without_start_or_end(self):
+        self.web.handle("action", self.body())
+        self.detail.update(status="error", remark="任务等待运行超时", startTime=None, endTime=None)
+        self.assertEqual(self.read_result()["status"], "待回传")
+        self.detail.update(status="waiting", remark="")
+        self.assertEqual(self.read_result()["status"], "等待调度")
+        self.detail.update(status="error", remark="任务等待运行超时")
+        self.assertEqual(self.read_result()["status"], "运行失败")
+        self.client.retry_job.assert_called_once_with("run")
+
+    def test_results_saved_terminal_survives_unreadable_chain_after_restart(self):
+        self.web.handle("action", self.body())
+        self.detail.update(status="finish", startTime=self.time_at(3), endTime=self.time_at(17))
+        self.assertEqual(self.read_result()["status"], "运行成功")
+        self.web = actions.WebActions()
+        (self.root / "retry_chains.json").write_text("{", encoding="utf-8")
+        self.client.query_job.reset_mock()
+        self.assertEqual(self.read_result()["status"], "运行成功")
+        self.client.query_job.assert_not_called()
+
+    def test_results_never_replay_unknown_and_never_query_waiting(self):
+        self.client.retry_job.side_effect = TimeoutError()
+        self.web.handle("action", self.body())
+        self.client.query_job.reset_mock()
+        self.assertEqual(self.web.handle("schedules", {"refresh": True})["items"][0]["state"], "unknown")
+        self.client.query_job.assert_not_called()
+        self.client.retry_job.assert_called_once_with("run")
+
     def test_nominal_retry_uses_original_id_even_with_missing_data(self):
         body = self.body()
         result = self.web.handle("action", body)
