@@ -17,8 +17,9 @@ from .rules import annotate_attention, is_loop_task, normalize_job, task_name
 from .storage import anomaly_transaction, operation_lock, housekeeping, read_json, read_ndjson, record_diagnostic, write_json, write_ndjson
 from .yingdao import OpenAPIError, SCREENSHOT_FIELDS, YingdaoClient, status_cn, without_image_links
 from .execution_history import retain_failure
-from .web_records import _failure_text
+from .failure_timeline import _failure_text, preserve, capture_image
 from .terminal_sync import sync_terminal_states
+from .web_connection import PatrolClient, patrol_client
 
 TERMINAL_LABELS = {"完成", "异常", "已停止"}
 
@@ -77,7 +78,7 @@ def _merge(existing: list[dict], incoming: list[dict], *, details: bool = False)
                 by_id[key] = _merge_detail(old, row)
                 continue
             evidence = retain_failure(old, row)
-            old.update(row)
+            old = preserve(old, row, {**old, **row})
             if evidence: old["firstFailure"] = evidence
             by_id[key] = normalize_job(without_image_links(old))
     return sorted(by_id.values(), key=lambda x: str(x.get("triggerTime", "")), reverse=True)
@@ -93,7 +94,7 @@ def _merge_detail(original: dict, detail: dict) -> dict:
     without_image_links(result)
     result["statusCn"] = status_cn(result.get("status"))
     if evidence: result["firstFailure"] = evidence
-    return normalize_job(result)
+    return normalize_job(preserve(original, detail, result))
 
 
 def _refresh_active_jobs(rows: list[dict], incoming: list[dict], client) -> tuple[list[dict], dict]:
@@ -120,6 +121,8 @@ def _refresh_active_jobs(rows: list[dict], incoming: list[dict], client) -> tupl
                 if not isinstance(detail, dict) or str(detail.get("jobUuid") or "") != uid or not detail.get("status"):
                     raise ValueError("Invalid tracked execution detail")
                 job.update(_merge_detail(job, detail))
+                # Keep the raw detail for screenshot attribution. The merged
+                # row can still contain a previous attempt's URL.
                 observations.append(detail)
             except Exception:
                 tracking["state"] = "query_failed"
@@ -147,6 +150,18 @@ def _screenshot_url(detail: dict) -> str:
         if isinstance(item, dict) and (item.get("url") or item.get("downloadUrl")):
             return str(item.get("url") or item.get("downloadUrl"))
     return ""
+
+
+def _capture_retries(client, rows, details, active_ids):
+    # Only the raw response can supply a screenshot for this attempt. A merged
+    # job may still contain the first failure's signed URL.
+    targets = {str(job.get("jobUuid")): job for job in details
+               if str(job.get("jobUuid")) in active_ids and _screenshot_url(job)}
+    if targets:
+        for row in rows:
+            detail = targets.get(str(row.get("jobUuid")))
+            if detail and len(row.get("failureEvents", [])) > 1:
+                capture_image(client, row, detail, _screenshot_url(detail))
 
 
 def _failure_window(job):
@@ -282,6 +297,9 @@ def _supplement_evidence(client, anomalies, rows, details, *, known=None, manual
         url = _screenshot_url(detail)
         if not url:
             continue
+        if retry:
+            _capture_retries(downloader, [row], [detail], {uid})
+            continue
         try:
             path = downloader.download_screenshot(url, uid)
         except Exception as exc:
@@ -333,6 +351,18 @@ def _outside_anomaly_retention(job: dict) -> bool:
         return False
 
 
+def _still_pending(snapshot: dict) -> bool:
+    # A user may have handled this failure while analysis was running.
+    uid = snapshot["job"].get("jobUuid")
+    if not uid:
+        return False
+    with anomaly_transaction():
+        if any(r.get("job", {}).get("jobUuid") == uid for r in read_ndjson("recycle_bin.ndjson")):
+            return False
+        matches = [r for r in read_ndjson("anomalies.ndjson") if r.get("job", {}).get("jobUuid") == uid]
+        return matches == [snapshot]
+
+
 def _analyze_pending(anomalies: list[dict], rows: list[dict], settings: dict) -> tuple[list[dict], list[dict]]:
     notices: list[dict] = []
     now = datetime.now().astimezone()
@@ -350,10 +380,11 @@ def _analyze_pending(anomalies: list[dict], rows: list[dict], settings: dict) ->
             except ValueError: pass
         retry_started = False
         try:
+            before_analysis = deepcopy(record)
             result = analyze(job, str(job.get("screenshotPath", "")))
             record.update({"aiState": "done", "analysis": result, "nextAiAttempt": ""})
             from .web_actions import reserved_for_manual
-            if settings.get("ai_auto_retry", False) and not reserved_for_manual(job):
+            if settings.get("ai_auto_retry", False) and not reserved_for_manual(job) and _still_pending(before_analysis):
                 retry_started = True
                 record["autoRetry"] = automatic_retry(job, settings, rows, result)
             notices.append({"type": "analysis", "jobUuid": job.get("jobUuid"), "title": task_name(job), "message": result.get("summary", "AI分析完成")})
@@ -383,7 +414,7 @@ def _analyze_pending(anomalies: list[dict], rows: list[dict], settings: dict) ->
 
 
 @serialized_execution_sync
-def run_scan(force: bool = False, analyze_ai: bool = True) -> dict:
+def run_scan(force: bool = False, analyze_ai: bool = True, *, link=None) -> dict:
     housekeeping()
     settings = load_settings()
     now = datetime.now().astimezone()
@@ -401,13 +432,19 @@ def run_scan(force: bool = False, analyze_ai: bool = True) -> dict:
 
     state = read_json("monitor_state.json", {})
     begin, scan_end, first_full = _scan_window(state, now)
-    client = YingdaoClient()
+    with patrol_client(settings, YingdaoClient, link) as client:
+        return _scan_with_client(client, now, settings, analyze_ai, begin, scan_end, first_full)
+
+
+def _scan_with_client(client, now, settings, analyze_ai, begin, scan_end, first_full):
     try:
         incoming = client.list_jobs(begin.strftime("%Y-%m-%d %H:%M:%S"), scan_end.strftime("%Y-%m-%d %H:%M:%S"), full=True, size=100)
     except Exception:
         write_json("monitor_status.json", {"ok": False, "message": "执行记录分页读取失败，完整扫描时间点保持不变", "updatedAt": _iso_now()})
         raise
     rows = _merge(read_json("run_records.json", []), incoming)
+    if isinstance(client, PatrolClient):
+        client.remember(rows)
     tracked_observations, tracking_stats = _refresh_active_jobs(rows, incoming, client)
     tracked_by_id = {str(job["jobUuid"]): job for job in tracked_observations}
     fresh = _merge(incoming, tracked_observations)
@@ -461,7 +498,8 @@ def run_scan(force: bool = False, analyze_ai: bool = True) -> dict:
         if read_json("recovery_queue.json", {}) == queue_snapshot:
             write_json("recovery_queue.json", queue)
     page_count = getattr(client, "last_list_pages", 0)
-    result = {"ok": True, "firstFull": first_full, "fetched": len(incoming), "records": len(rows), "anomalies": len(anomalies), "attention": sum(1 for x in anomalies if x.get("needsAttention") and not x.get("resolved")), "notifications": notices, "recoverySync": recovery_stats, "activeTracking": tracking_stats, "updatedAt": _iso_now(),
+    result = {"ok": True, "connectionSource": client.last_read if isinstance(client, PatrolClient) else "key",
+              "firstFull": first_full, "fetched": len(incoming), "records": len(rows), "anomalies": len(anomalies), "attention": sum(1 for x in anomalies if x.get("needsAttention") and not x.get("resolved")), "notifications": notices, "recoverySync": recovery_stats, "activeTracking": tracking_stats, "updatedAt": _iso_now(),
               "scanWindow": {"mode": "bootstrap" if first_full else "incremental", "begin": begin.isoformat(), "end": scan_end.isoformat(), "pages": page_count if isinstance(page_count, int) else 0}}
     write_json("monitor_status.json", result)
     # Advance only after every page and both record stores have been saved.
@@ -483,6 +521,9 @@ def run_scan(force: bool = False, analyze_ai: bool = True) -> dict:
     result["terminalSync"] = _board_terminal_sync(client, now=now,
         skip_ids={str(job.get("jobUuid")) for job in [*incoming, *tracked_observations, *observations]} | queried_details
                  | {str(record.get("job", {}).get("jobUuid")) for record in anomalies if is_pending(record)})
+    if isinstance(client, PatrolClient):
+        result["connectionSource"] = client.last_read
+        client.close()
     write_json("monitor_status.json", result)
     if analyze_ai:
         analysis_snapshot = deepcopy(anomalies)
@@ -497,24 +538,30 @@ def run_scan(force: bool = False, analyze_ai: bool = True) -> dict:
     return result
 
 
-def sync_pending(console=None) -> dict:
+def sync_pending(console=None, *, link=None) -> dict:
     """Manually refresh all eligible anomalies without scanning, AI or retries."""
     with operation_lock("execution_sync", wait_seconds=180) as acquired:
         if not acquired:
             return {"ok": True, "skipped": "execution_sync_busy", "updatedAt": _iso_now()}
-        return _sync_pending(console)
+        return _sync_pending(console, link)
 
 
-def _sync_pending(console) -> dict:
+def _sync_pending(console, link=None) -> dict:
     settings = load_settings()
+    with patrol_client(settings, YingdaoClient, link) as client:
+        return _sync_with_client(client, settings, console if settings.get("yingdao_connection") != "key" else None)
+
+
+def _sync_with_client(client, settings, console) -> dict:
     with anomaly_transaction():
         snapshot = read_ndjson("anomalies.ndjson")
         queue_snapshot = read_json("recovery_queue.json", {})
         recycled = {str(r.get("job", {}).get("jobUuid")) for r in read_ndjson("recycle_bin.ndjson")}
-        cached_jobs = read_json("run_records.json", []) if console else []
+        cached_jobs = read_json("run_records.json", []) if console or (isinstance(client, PatrolClient) and client.source == "plugin") else []
     anomalies = deepcopy([r for r in snapshot if str(r.get("job", {}).get("jobUuid")) not in recycled])
     queue = deepcopy(queue_snapshot)
-    client = YingdaoClient()
+    if isinstance(client, PatrolClient):
+        client.remember(cached_jobs)
     chains = read_json("retry_chains.json", {})
     observations, stats = reconcile_pending(anomalies, [], chains, client, queue, full=True, source="manual_sync")
     console_stats = {"state": "not_connected"}
@@ -537,7 +584,7 @@ def _sync_pending(console) -> dict:
             row = enriched[job["jobUuid"]]
             if _same_failure(job, row):
                 _retain_summary(job, _failure_window(job), _failure_text(row))
-            for field in ("screenshotPath",):
+            for field in ("failureEvents", "screenshotPath"):
                 if row.get(field):
                     job[field] = row[field]
     with anomaly_transaction():
@@ -567,4 +614,5 @@ def _sync_pending(console) -> dict:
     terminal = _board_terminal_sync(client, skip_ids={str(job.get("jobUuid")) for job in observations}
         | {str(record.get("job", {}).get("jobUuid")) for record in snapshot if is_pending(record, include_unfocused=True)})
     return {"ok": True, "recoverySync": stats, "consoleRetrySync": console_stats,
+            "connectionSource": client.last_read if isinstance(client, PatrolClient) else "key",
             "terminalSync": terminal, "updatedAt": _iso_now()}

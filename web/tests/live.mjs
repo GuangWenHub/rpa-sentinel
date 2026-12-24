@@ -30,7 +30,6 @@ const origin = 'http://127.0.0.1:50124',
   key = 'b'.repeat(43)
 const row = {
   id: 'a1',
-  hasScreenshot: true,
   name: '报表导出_测试一',
   robot: 'bot-01',
   state: '异常',
@@ -44,6 +43,7 @@ const row = {
   ai: '检查加载顺序',
   time: Date.now() - 70000,
   failureTime: Date.now() - 5000,
+  failureCount: 3,
   duration: 65,
 }
 const data = [
@@ -57,14 +57,26 @@ const data = [
     currentState: '完成',
     summary: '',
     failureTime: 0,
+    failureCount: 0,
   },
 ]
 const state = {
+  connection: 'fallback',
+  lastSource: 'fallback',
+  lastSourceAt: Date.now() - 60000,
+  activeSource: '',
+  plugin: {
+    state: 'online',
+    version: '1.6.3',
+    patrol: false,
+    checkedAt: new Date().toISOString(),
+  },
   next: '2026-12-22 09:00',
   last: new Date().toISOString(),
   landing: '运行看板',
   job: '',
   serial: 0,
+  scanSerial: 0,
   paused: false,
   roster: true,
   frequency: 10,
@@ -76,6 +88,10 @@ const state = {
   memory: 27,
   cpu: 0.2,
 }
+let traceMode = 'ok'
+let failImage = false
+let batchRows = null
+const replies = []
 let scheduleRows = []
 const events = [],
   problems = []
@@ -96,7 +112,10 @@ try {
       return route.abort()
     }
     if (req.method() === 'GET' && url.pathname === '/')
-      return route.fulfill({ body: html, contentType: 'text/html; charset=utf-8' })
+      return route.fulfill({
+        body: html,
+        contentType: 'text/html; charset=utf-8',
+      })
     const endpoint = url.pathname.split('/').at(-1),
       body = req.postDataJSON()
     if (req.method() !== 'POST' || req.headers()['x-sentinel'] !== (endpoint === 'session' ? ticket : key))
@@ -108,28 +127,157 @@ try {
         return send({ key })
       case 'status':
         return send(state)
+      case 'plugin-version':
+        return send({
+          version: state.plugin.version,
+          patrol: state.plugin.patrol,
+        })
       case 'overview':
-        return send({ rows: data, retries: [], pending: 1 })
+        return send({
+          rows: data,
+          retries: [{ ...row, retrying: true, retryState: '运行中' }],
+          pending: 0,
+        })
       case 'pause':
         state.paused = body.paused
         return send(state)
       case 'mark':
+        if (batchRows) {
+          assert.equal(body.id, 'a4')
+          assert.equal(body.revision, batchRows[2].revision + 'x')
+          return send({
+            id: body.id,
+            revision: body.revision + '1',
+            mark: body.mark,
+          })
+        }
         if (body.revision !== row.revision) problems.push('stale revision')
         row.revision += '1'
         row.mark = body.mark
         return send(row)
-      case 'screenshot':
+      case 'batch-mark':
         return send({
-          image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pZkAAAAASUVORK5CYII=',
+          items: body.items.map((item) => ({
+            ...item,
+            revision: item.revision + 'x',
+            mark: body.mark,
+          })),
+        })
+      case 'action': {
+        const state = replies.shift()
+        assert.ok(state)
+        if (state === 'slow') await new Promise((resolve) => setTimeout(resolve, 800))
+        return send({
+          state: state === 'slow' ? 'accepted' : state,
+          message: '模拟回执',
+        })
+      }
+      case 'timeline':
+        if (traceMode === 'error') return route.fulfill({ status: 400, json: { error: '模拟不可读' } })
+        if (traceMode === 'empty') return send({ events: [] })
+        if (row.failureCount === 1)
+          return send({ events: [{ id: row.id, time: row.time, summary: row.summary, picture: 'original' }] })
+        return send({
+          events: [
+            {
+              id: 'a1',
+              time: row.time,
+              timeKind: 'end',
+              robot: 'bot-01',
+              summary: '定位导出按钮超时，未找到元素',
+              picture: 'original',
+            },
+            {
+              id: 'a1',
+              time: row.time + 20000,
+              timeKind: 'end',
+              robot: 'bot-01',
+              summary: '点击导出后等待下载超时',
+              otherSummaries: ['稍后返回的详细说明'.repeat(30)],
+            },
+            {
+              id: 'a3',
+              time: row.time + 40000,
+              timeKind: 'end',
+              robot: 'bot-02',
+              summary: '导出的文件未生成，未能完成本轮数据校验',
+              picture: 'c'.repeat(24),
+            },
+          ],
+          recovery: row.mark === '已解决' ? { time: row.time + 60000, id: 'a3' } : null,
+        })
+      case 'screenshot':
+        if (failImage) {
+          failImage = false
+          return route.fulfill({ status: 400, json: { error: '模拟图片读取失败' } })
+        }
+        if (body.id === 'a3' || row.failureCount === 1)
+          return send({
+            image:
+              'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22900%22 height=%22500%22/%3E',
+          })
+        return send({
+          image:
+            'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pZkAAAAASUVORK5CYII=',
         })
       case 'records':
+        if (batchRows) {
+          const rows = body.q === 'abc' ? [] : batchRows
+          return send({
+            rows: rows.slice(body.offset, body.offset + body.limit),
+            total: rows.length,
+            robots: ['bot-01'],
+          })
+        }
         return send({
           rows: body.q === 'abc' ? [] : body.view === 'runs' ? data : [row],
           total: body.q === 'abc' ? 0 : body.view === 'runs' ? 2 : 1,
           robots: ['bot-01'],
         })
+      case 'ui-pref':
+        assert.ok(body.name && 'value' in body)
+        return send({ saved: true })
       case 'plans':
         return send({
+          version: 'one',
+          advanced: [],
+          idle: true,
+          valid: true,
+          connected: false,
+          writable: false,
+          status: {
+            connection: '未连接',
+            plan: '读取计划',
+            history: '核对历史',
+            formula: '计算公式',
+            ai: 'AI 分析',
+          },
+          groups: [
+            {
+              id: 'stored',
+              name: '本地草稿',
+              enabled: true,
+              fields: [
+                {
+                  id: 0,
+                  name: '执行上限',
+                  wait: false,
+                  valid: true,
+                  count: 8,
+                  days: 30,
+                  formula: 18,
+                  ai: null,
+                  minutes: 16,
+                  current: '16 分钟',
+                  note: '等待分析',
+                  source: '公式',
+                  draft: '18',
+                  checked: true,
+                  category: 1,
+                },
+              ],
+            },
+          ],
           rows: [
             {
               name: '本地草稿',
@@ -147,10 +295,56 @@ try {
         return send({ opened: true })
       case 'schedules':
         return send({ items: scheduleRows })
+      case 'resource-history': {
+        const hours = body.hours
+        const end = Math.floor(Date.now() / 1000)
+        const start = end - 3600 * hours
+        const step = { 1: 30, 6: 150, 24: 600, 168: 3600 }[hours]
+        assert.ok(step)
+        const series = (scale) => {
+          const points = Array.from({ length: (end - start) / step }, (_, bucket) => {
+            const first = start + bucket * step + 1
+            const last = first + step - 30
+            const average =
+              scale *
+              (0.43 +
+                Math.pow(Math.sin(bucket / 9), 6) * 0.22 +
+                Math.pow(Math.cos(bucket / 4), 4) * 0.11 +
+                (bucket % 7) * 0.021)
+            return {
+              bucket,
+              first,
+              last,
+              count: step / 30,
+              average,
+              peak: average + (step > 30 ? scale * 0.11 : 0),
+            }
+          }).filter((p) => p.bucket < 32 || p.bucket > 37)
+          const peak = points[Math.floor(points.length * 0.65)]
+          peak.peak = scale
+          if (step === 30) peak.average = scale
+          return {
+            count: (points.length * step) / 30,
+            peak: scale,
+            peakAt: peak.first,
+            average: scale * 0.6,
+            points,
+          }
+        }
+        const empty = { count: 0, points: [] }
+        return send({
+          start,
+          end,
+          step,
+          memory: hours === 6 ? empty : series(hours === 1 ? 40 : 60),
+          cpu: hours === 6 ? empty : series(0.75),
+        })
+      }
       case 'schedule':
         return send({ state: 'waiting', message: '已添加' })
       case 'scan':
         state.serial++
+        state.scanSerial++
         state.message = '巡检完成'
         return send({ started: true })
       default:
@@ -178,12 +372,52 @@ try {
   assert.equal(await loc('.metric b').first().innerText(), '2')
   assert.equal(events[0].endpoint, 'session')
   assert.ok(!(await page.evaluate(() => JSON.stringify([sessionStorage, localStorage]).includes('报表导出'))))
+  const indicator = loc('.yd-status')
+  assert.ok(events.find((e) => e.endpoint === 'status').body.checkPlugin)
+  assert.match(await indicator.innerText(), /插件已连 · 未授权/)
+  assert.match(await indicator.innerText(), /上次 备用 API/)
+  await indicator.click()
+  await loc('.yd-detail').waitFor()
+  assert.ok((await loc('.yd-detail').innerText()).includes('v1.6.3'))
+  await shot('link')
+  state.plugin.patrol = true
+  state.activeSource = 'plugin'
+  await btn('重新检测').click()
+  await indicator.getByText('本轮 插件').waitFor()
+  assert.match(await indicator.innerText(), /插件已连接/)
+  await page.keyboard.press('Escape')
+  state.plugin = { state: 'offline' }
+  state.activeSource = 'fallback'
   await btn('暂停巡检').click()
+  await indicator.getByText('插件未连接').waitFor()
+  await indicator.getByText('本轮 备用 API').waitFor()
+  state.activeSource = ''
+  state.connection = 'key'
+  state.lastSource = 'key'
   await btn('继续巡检').click()
   await btn('暂停巡检').waitFor()
+  await indicator.getByText('上次 API').waitFor()
+  state.lastSource = ''
+  state.connection = 'fallback'
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await indicator.getByText('预计备用 API').waitFor()
+  state.plugin = {
+    state: 'online',
+    version: '1.6.3',
+    patrol: false,
+    checkedAt: new Date().toISOString(),
+  }
+  state.connection = 'fallback'
+  state.lastSource = 'fallback'
   await btn('立即巡检').click()
   await page.waitForTimeout(350)
   assert.equal(events.filter((x) => x.endpoint === 'scan').length, 1)
+  await loc('.live-entry .trace-link').click()
+  await loc('.live-trace').waitFor()
+  await loc('.trace-latest').waitFor()
+  await page.keyboard.press('Escape')
+  row.hasScreenshot = true
+  row.failureCount = 1
   await nav('异常管理')
   const record = loc('[data-execution=a1]')
   await record.waitFor()
@@ -200,7 +434,7 @@ try {
       'The enlarged screenshot must be above execution details',
     )
   }
-  const direct = record.getByTitle('查看异常截图')
+  const direct = record.getByTitle('查看首次异常截图')
   for (const [width, height] of [[1908, 918], [1475, 724], [1154, 724], [390, 724]]) {
     await page.setViewportSize({ width, height })
     const from = events.length
@@ -217,45 +451,147 @@ try {
     assert.ok(await direct.evaluate((el) => el === document.activeElement))
   }
   await page.setViewportSize({ width: 1154, height: 724 })
+  row.hasScreenshot = false
+  row.failureCount = 3
+  const scheduleRequests = () => events.filter((x) => x.endpoint === 'schedule')
+  const modalRetry = loc('dialog[open]')
   const retryOrder = ['立即重试', '空闲后重试', '定时重试']
   const options = loc('dialog[open] .schedule-kinds button')
   await record.getByText('重试', { exact: true }).click()
+  assert.equal(await btn('立即重试').getAttribute('aria-pressed'), 'true')
   assert.deepEqual(await options.allTextContents(), retryOrder)
-  assert.equal(await options.first().getAttribute('aria-pressed'), 'true')
-  await btn('取消').click()
+  await modalRetry.getByRole('button', { name: '定时重试', exact: true }).click()
+  const delay = page.getByLabel('延迟分钟', { exact: true })
+  await delay.fill('0')
+  assert.ok(await loc('.schedule-submit').isDisabled())
+  await delay.fill('45')
+  await loc('.schedule-target').filter({ hasText: '45 分钟' }).waitFor()
+  await btn('明天').click()
+  await page.getByLabel('执行时间', { exact: true }).fill('14:37')
+  assert.ok(Number(await delay.inputValue()) > 45)
+  assert.equal(await btn('明天').getAttribute('aria-pressed'), 'true')
+  for (const width of [390, 960, 1475, 1154]) {
+    await page.setViewportSize({ width, height: 724 })
+    assert.ok(
+      await modalRetry.locator('.schedule-content').evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    )
+  }
+  await page.waitForTimeout(180)
+  await shot('retry')
+  await loc('.schedule-submit').click()
+  await modalRetry.waitFor({ state: 'hidden' })
+  const booked = scheduleRequests().at(-1).body
+  assert.equal(booked.id, row.id)
+  assert.equal(booked.revision, row.revision)
+  assert.ok(
+    booked.confirmed &&
+      booked.kind === 'retry' &&
+      booked.time.time === '14:37' &&
+      booked.time.date &&
+      !booked.time.delay,
+  )
   await record.getByRole('button', { name: '定时重试', exact: true }).click()
   assert.deepEqual(await options.allTextContents(), retryOrder)
   assert.equal(await options.nth(1).getAttribute('aria-pressed'), 'true')
   assert.equal(await loc('.schedule-submit').innerText(), '添加空闲后重试')
   assert.equal(await page.getByLabel('延迟分钟', { exact: true }).count(), 0)
-  await options.last().click()
-  await page.getByLabel('延迟分钟', { exact: true }).fill('22')
-  await btn('取消').click()
-  assert.ok(!events.some((x) => x.endpoint === 'schedule'))
+  await modalRetry.getByRole('button', { name: '定时重试', exact: true }).click()
+  await delay.fill('22')
+  await loc('.schedule-submit').click()
+  await modalRetry.waitFor({ state: 'hidden' })
+  assert.deepEqual(scheduleRequests().at(-1).body.time, { delay: '22' })
   await record.getByRole('button', { name: '定时重试', exact: true }).click()
-  await btn('添加空闲后重试').click()
-  await loc('dialog[open]').waitFor({ state: 'hidden' })
-  const idle = events.find((x) => x.endpoint === 'schedule').body
-  assert.ok(idle.id === row.id && idle.confirmed && idle.kind === 'idle' && !idle.time)
+  assert.equal(await options.nth(1).getAttribute('aria-pressed'), 'true')
+  assert.equal(await delay.count(), 0)
+  await loc('.schedule-submit').click()
+  await modalRetry.waitFor({ state: 'hidden' })
+  const idle = scheduleRequests().at(-1).body
+  assert.ok(idle.confirmed && idle.kind === 'idle' && !idle.time && idle.id === row.id)
+  await btn('定时管理').click()
+  await loc('.schedule-empty').filter({ hasText: '暂无执行操作' }).waitFor()
+  await page.keyboard.press('Escape')
+  assert.equal(scheduleRequests().length, 3)
+  if (process.env.CAPTURE) await loc('.top').screenshot({ path: 'dist/live-top.png' })
   await record.getByText('已解决', { exact: true }).click()
   await loc('.live-muted .badge').waitFor()
-  await page.keyboard.press('Control+z')
-  await record.locator('.badge').getByText('待处理', { exact: true }).waitFor()
+  assert.ok(await record.getByRole('button', { name: '定时重试', exact: true }).isDisabled())
+  const beforeImages = events.length
   await record.getByText('详情', { exact: true }).click()
-  await loc('.live-detail img').waitFor()
-  assert.deepEqual(events.findLast((e) => e.endpoint === 'screenshot').body, { id: 'a1' })
-  await loc('.live-detail img').click()
+  await loc('.trace-latest').waitFor()
+  const previews = loc('.trace-preview img')
+  await previews.nth(1).waitFor()
+  assert.ok(await previews.evaluateAll((images) => images.every((img) => img.naturalWidth > 0)))
+  assert.equal(await previews.count(), 2)
+  const requests = () => events.slice(beforeImages).filter((e) => e.endpoint === 'screenshot')
+  assert.deepEqual(
+    requests()
+      .map((e) => e.body)
+      .sort((a, b) => a.id.localeCompare(b.id)),
+    [
+      { id: 'a1', picture: '' },
+      { id: 'a3', picture: 'c'.repeat(24) },
+    ],
+  )
+  assert.ok((await loc('dialog[open]').innerText()).includes('定位导出'))
+  assert.equal(await loc('.trace-summary').count(), 3)
+  assert.ok((await loc('.trace-summary').first().innerText()).includes('文件未生成'))
+  assert.equal(await loc('.trace-success').count(), 1)
+  for (const width of [1154, 1475, 768, 390]) {
+    await page.setViewportSize({ width, height: 724 })
+    await shot('timeline-' + width)
+    assert.ok(await loc('.live-detail').evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+    assert.ok(await loc('.live-trace').evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+  }
+  await page.setViewportSize({ width: 1154, height: 724 })
+  await loc('.trace-notes summary').click()
+  assert.ok(await loc('.trace-notes p').isVisible())
+  assert.ok(await loc('.live-detail').evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+  await loc('.trace-notes summary').click()
+  await btn('最新在前').click()
+  assert.ok((await loc('.trace-summary').first().innerText()).includes('定位导出'))
+  await previews.last().click()
   await assertFront()
+  assert.equal(await loc('.live-zoom img').getAttribute('src'), await previews.last().getAttribute('src'))
+  assert.equal(requests().length, 2)
   await page.keyboard.press('Escape')
   await loc('.live-zoom').waitFor({ state: 'hidden' })
-  assert.ok((await loc('dialog[open]').innerText()).includes('定位导出'))
+  assert.ok(await loc('.live-detail').isVisible())
+  assert.equal(await loc('dialog[open]').count(), 1)
   await page.keyboard.press('Escape')
+  await page.keyboard.press('Control+z')
+  await record.locator('.badge').getByText('待处理', { exact: true }).waitFor()
+  row.hasScreenshot = true
+  traceMode = 'error'
+  await record.locator('.trace-link').click()
+  await loc('.trace-error').waitFor()
+  traceMode = 'empty'
+  await btn('重新读取').click()
+  await page.getByText('本机暂无可核实的关联异常。').waitFor()
+  assert.ok((await loc('.live-detail').innerText()).includes('定位导出'))
+  traceMode = 'ok'
+  await page.keyboard.press('Escape')
+  failImage = true
+  await record.locator('.trace-link').click()
+  await btn('截图读取失败，重新加载').click()
+  await loc('.trace-preview img').nth(1).waitFor()
+  await page.keyboard.press('Escape')
+  row.hasScreenshot = false
   await btn('显示列').click()
   assert.equal(await loc('.column-option').count(), 4)
   await btn('完成').click()
   await nav('执行记录')
   await record.waitFor()
   await shot('runs')
+  await record.locator('.trace-link').click()
+  await loc('.trace-latest').waitFor()
+  assert.equal(await loc('.trace-summary').count(), 3)
+  const firstPreview = loc('.trace-preview').first()
+  await firstPreview.click()
+  await assertFront()
+  await page.keyboard.press('Escape')
+  await viewer.waitFor({ state: 'detached' })
+  assert.ok(await firstPreview.evaluate((el) => el === document.activeElement))
+  await page.keyboard.press('Escape')
   await record.getByText('异常重试').click()
   await btn('取消').click()
   assert.ok(!events.some((x) => x.endpoint === 'action'))
@@ -311,13 +647,41 @@ try {
         x.body.confirmed,
     ),
   )
+  replies.push('accepted')
+  await record.getByText('异常重试').click()
+  await btn('确认重试').click()
+  await loc('.la-result').waitFor()
+  const immediate = events.filter((x) => x.endpoint === 'action').at(-1).body
+  assert.ok(immediate.kind === 'retry' && immediate.confirmed && immediate.id === 'a1' && !immediate.time)
+  await page.keyboard.press('Escape')
   await page.getByLabel('记录搜索').fill('abc')
   await loc('.live-empty').waitFor()
   await nav('计划超时建议')
   await page.getByText('本地草稿', { exact: true }).waitFor()
-  await btn('打开计划工具').click()
+  // The plan editor now runs directly in the main window.
+  assert.equal(await btn('打开计划工具').count(), 0)
+  assert.ok(await btn('连接影刀').isVisible())
+  assert.ok((await loc('main').innerText()).includes('核对历史'))
   await nav('系统监控')
-  assert.ok((await loc('main').innerText()).includes('27 MB'))
+  const reenter = page.waitForRequest((req) => req.url().endsWith('/api/plans'))
+  await nav('计划超时建议')
+  await reenter
+
+  await page.getByText('本地草稿', { exact: true }).waitFor()
+  assert.ok(events.filter((x) => x.endpoint === 'plans').length >= 2)
+  assert.equal(events.filter((x) => x.endpoint === 'desktop' || x.endpoint === 'plan-command').length, 0)
+  await nav('系统监控')
+  assert.ok((await loc('main').innerText()).includes('27 MiB'))
+  await loc('.res-values').filter({ hasText: '40.0 MiB' }).waitFor()
+  assert.ok((await loc('.res-grid').innerText()).includes('24.0 MiB'))
+  await btn('近 6 小时').click()
+  await loc('.res-empty').first().waitFor()
+  await btn('近 7 天').click()
+  await loc('.res-values').filter({ hasText: '60.0 MiB' }).waitFor()
+  assert.ok((await loc('.res-grid').innerText()).includes('0.75%'))
+  await loc('.res-plot').first().hover()
+  await loc('.res-tip').filter({ hasText: '峰值' }).waitFor()
+  await page.mouse.move(2, 2)
   await shot('health')
   for (const width of [1475, 1154, 960, 390]) {
     await page.setViewportSize({ width, height: 724 })
@@ -325,6 +689,16 @@ try {
       await nav(n)
       await page.waitForTimeout(220)
       assert.ok(await loc('main').evaluate((e) => e.scrollWidth <= e.clientWidth + 1), n + ' at ' + width)
+      if (n === '系统监控') {
+        await loc('.res-grid').waitFor()
+        assert.equal(await btn('近 7 天').getAttribute('aria-pressed'), 'true')
+        assert.ok(
+          await loc('.res-chart').evaluateAll((nodes) =>
+            nodes.every((e) => e.scrollWidth <= e.clientWidth + 1),
+          ),
+        )
+        await shot('health-' + width)
+      }
       if (width >= 1154 && (n === '执行记录' || n === '异常管理')) {
         assert.ok(
           await loc('.live-scroll').evaluate((e) => e.scrollWidth <= e.clientWidth + 1),
@@ -339,10 +713,202 @@ try {
       }
     }
   }
+  // Multiple selection is page-local. Use synthetic jobs only and intercept every write.
+  await page.setViewportSize({ width: 1154, height: 724 })
+  batchRows = [
+    row,
+    { ...row, id: 'a3', name: '订单复核', robot: 'bot-03', loop: true },
+    { ...row, id: 'a4', name: '数据归档', robot: 'bot-04' },
+  ]
+  const selectedAll = loc('.live-head .live-pick'),
+    toolbar = loc('.live-bulk')
+  const op = (name) => toolbar.locator('[data-op="' + name + '"]')
+  const history = (route) => events.filter((e) => e.endpoint === route).map((e) => e.body)
+  const modal = loc('dialog.live-batch[open]')
+  const finish = async () => {
+    await modal.getByRole('button', { name: '完成', exact: true }).click()
+    await modal.waitFor({ state: 'hidden' })
+    await toolbar.waitFor({ state: 'hidden' })
+  }
+  await nav('异常管理')
+  await page.getByTitle('筛选记录状态').selectOption({ label: '待处理' })
+  await selectedAll.check()
+  await shot('selected')
+  assert.equal(await loc('.live-entry[data-selected]').count(), 3)
+  await loc('[data-execution=a3] .live-pick').uncheck()
+  assert.ok(await selectedAll.evaluate((el) => el.indeterminate))
+  await op('无需处理').click()
+  assert.equal(await modal.locator('.batch-item').count(), 2)
+  await btn('取消').click()
+  assert.equal(history('batch-mark').length, 0)
+  await op('已解决').click()
+  assert.ok(await btn('批量处理循环异常').isDisabled())
+  await btn('确认标为已解决 2 条').click()
+  await finish()
+  assert.equal(history('batch-mark').length, 1)
+  const marked = history('batch-mark')[0]
+  assert.deepEqual(
+    marked.items.map((item) => item.id),
+    ['a1', 'a4'],
+  )
+  assert.ok(marked.confirmed && marked.mark === '已解决' && marked.items[0].revision === row.revision)
+  assert.equal(history('ignore-loops').length, 0)
+  const undoRequest = page.waitForResponse((res) => res.url().endsWith('/api/mark'))
+  await page.getByTitle('撤销处理方式 Ctrl+Z').click()
+  await undoRequest
+  assert.equal(history('mark').at(-1).mark, '待处理')
+  await selectedAll.check()
+  await op('analyze').click()
+  assert.ok((await modal.innerText()).includes('循环任务跳过 AI'))
+  await btn('取消').click()
+  await page.getByLabel('记录搜索').fill('abc')
+  await toolbar.waitFor({ state: 'hidden' })
+  await loc('.live-empty').waitFor()
+  await page.getByLabel('记录搜索').fill('')
+  await selectedAll.check()
+  await op('retry').click()
+  assert.deepEqual(await options.allTextContents(), retryOrder)
+  assert.equal(await options.first().getAttribute('aria-pressed'), 'true')
+  await btn('空闲后重试').click()
+  const fromSchedule = history('schedule').length
+  await btn('确认空闲后重试 3 条').click()
+  await finish()
+  const scheduled = history('schedule').slice(fromSchedule)
+  assert.equal(new Set(scheduled.map((b) => b.ticket)).size, 3)
+  assert.ok(scheduled.every((b) => b.confirmed && b.kind === 'idle' && !b.time))
+  batchRows = [
+    ...batchRows,
+    data[1],
+    {
+      ...row,
+      id: 'run',
+      name: '正在运行的导出',
+      hasIssue: false,
+      currentState: '运行中',
+      state: '运行中',
+    },
+    {
+      ...row,
+      id: 'queue',
+      name: '队列任务',
+      hasIssue: false,
+      currentState: '等待调度',
+      state: '等待调度',
+    },
+    {
+      ...row,
+      id: 'old',
+      name: '已恢复任务',
+      currentState: '完成',
+      recovered: true,
+    },
+  ]
+  await nav('执行记录')
+  await selectedAll.check()
+  await op('stop').click()
+  assert.equal(await modal.locator('[data-result=待确认]').count(), 2)
+  await btn('定时停止').click()
+  await page.getByLabel('延迟分钟', { exact: true }).fill('15')
+  await btn('确认定时停止 1 条').click()
+  await finish()
+  const stopped = history('schedule').at(-1)
+  assert.ok(stopped.kind === 'stop' && stopped.id === 'run' && stopped.time.delay === '15')
+  await selectedAll.check()
+  await op('again').click()
+  assert.equal(await modal.locator('[data-result=待确认]').count(), 5)
+  await btn('取消').click()
+  await op('retry').click()
+  assert.equal(await modal.locator('[data-result=已跳过]').count(), 4)
+  await shot('batch')
+  const before = history('action').length
+  replies.push('accepted', 'unknown')
+  await btn('确认异常重试 3 条').click()
+  await modal.getByRole('button', { name: '完成', exact: true }).waitFor()
+  assert.equal(await modal.locator('[data-result=待核实]').count(), 1)
+  assert.equal(await modal.locator('[data-result=未执行]').count(), 1)
+  assert.equal(await modal.locator('[data-result=已受理]').count(), 1)
+  await finish()
+  const retries = history('action').slice(before)
+  assert.deepEqual(
+    retries.map((x) => x.id),
+    ['a1', 'a3'],
+  )
+  assert.ok(
+    retries.every((x) => x.kind === 'retry' && x.confirmed && x.state === '异常' && x.batchEpoch === 0),
+  )
+  assert.notEqual(retries[0].ticket, retries[1].ticket)
+  await selectedAll.check()
+  await op('again').click()
+  replies.push('slow')
+  await btn('确认再次执行 5 条').click()
+  await btn('停止后续提交').click()
+  await finish()
+  assert.equal(history('action').length, before + 3)
+  assert.equal(history('action').at(-1).kind, 'again')
+  await selectedAll.check()
+  await op('stop').click()
+  replies.push('skipped', 'accepted')
+  await btn('确认停止任务 2 条').click()
+  await finish()
+  assert.deepEqual(
+    history('action')
+      .slice(-2)
+      .map((x) => x.id),
+    ['run', 'queue'],
+  )
+  assert.equal(history('analyze').length, 0)
+  for (const width of [1475, 1154, 960, 390]) {
+    await page.setViewportSize({ width, height: 724 })
+    await selectedAll.check()
+    assert.ok(await loc('main').evaluate((e) => e.scrollWidth <= e.clientWidth + 1))
+    await op('retry').click()
+    await btn('定时重试').click()
+    assert.ok(await modal.evaluate((e) => e.scrollWidth <= e.clientWidth + 1))
+    assert.ok(await modal.locator('.schedule-content').evaluate((e) => e.scrollWidth <= e.clientWidth + 1))
+    await btn('取消').click()
+    await btn('清空选择').click()
+  }
+  assert.equal(replies.length, 0)
+  for (const width of [1475, 1154, 1141, 1024, 981, 960, 821, 750, 681, 611, 560, 390, 360, 320]) {
+    await page.setViewportSize({ width, height: 724 })
+    assert.ok(
+      await loc('.top').evaluate(
+        (e) =>
+          e.scrollWidth <= e.clientWidth + 1 &&
+          e.getBoundingClientRect().right <= innerWidth + 1 &&
+          Array.from(e.children).every(
+            (c) => c.getBoundingClientRect().bottom <= e.getBoundingClientRect().bottom + 1,
+          ),
+      ),
+      'top overflow ' + width,
+    )
+    assert.ok(await indicator.isVisible())
+  }
+  await page.setViewportSize({ width: 1154, height: 724 })
+  batchRows = Array.from({ length: 51 }, (_, i) => ({
+    ...row,
+    id: 'bulk-' + i,
+  }))
+  await nav('执行记录')
+  await loc('[data-execution="bulk-49"]').waitFor()
+  await selectedAll.check()
+  assert.equal(await loc('.live-entry[data-selected]').count(), 50)
+  await page.getByTitle('下一页').click()
+  await loc('[data-execution="bulk-50"]').waitFor()
+  assert.equal(await toolbar.count(), 0)
+  assert.equal(await selectedAll.isChecked(), false)
+  await selectedAll.check()
+  await op('retry').click()
+  assert.equal(await modal.locator('.batch-item').count(), 1)
+  await btn('取消').click()
+  batchRows = batchRows.slice(0, 50)
+  await btn('刷新记录').click()
+  await loc('[data-execution="bulk-49"]').waitFor()
+  assert.equal(await toolbar.count(), 0)
   assert.deepEqual(problems, [])
   assert.equal(events.filter((x) => x.endpoint === 'session').length, 1)
   console.log(
-    'PASS 本机正式构建、演示隔离、握手、启动、暂停、巡检、处置与撤销、定时重试、计划草稿、资源面板、4 档布局。全部为拦截测试。',
+    'PASS 本机正式构建、演示隔离、握手、启动、暂停、巡检、插件状态与实际读取来源、14 档顶栏宽度、异常历程、同次摘要、截图、读取恢复、处置与撤销、多选批量标记和任务控制、分批中止、定时重试、计划草稿、资源面板、4 档布局。全部为拦截测试。',
   )
 } finally {
   await browser.close()

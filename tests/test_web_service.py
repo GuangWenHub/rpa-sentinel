@@ -37,14 +37,14 @@ class ServiceTests(unittest.TestCase):
             self.addCleanup(guard.stop)
         web_service.datetime.now.side_effect = lambda: self.stamp
         self.records, self.settings, self.actions = Mock(), Mock(), Mock()
-        self.alert, self.open_tool, self.restart = Mock(return_value=[]), Mock(), Mock()
+        self.alert, self.restart = Mock(return_value=[]), Mock()
         self.service = self.host()
         self.scan = web_service.monitor.run_scan
         self.sync = web_service.monitor.sync_pending
 
     def host(self):
         return web_service.Service(self.records, self.settings, self.actions,
-                                   self.alert, self.open_tool, self.restart)
+                                   self.alert, self.restart)
 
     def one_cycle(self, function):
         """Make one pass over the scheduler without sleeping."""
@@ -76,6 +76,70 @@ class ServiceTests(unittest.TestCase):
         self.scan.assert_not_called()
         self.assertEqual(self.service.handle("pause", {"paused": False})["next"], "2026-12-18 08:10")
 
+    def test_resource_windows_use_raw_samples_and_keep_gaps(self):
+        store = web_service.resources
+        scope = self.service.views.scope
+        end = 1800000000
+        with patch.object(store.time, "time", return_value=end):
+            def query(hours):
+                return self.service.handle("resource-history", {"hours": hours})
+            for hours in (True, "1", None, 23):
+                with self.assertRaises(ValueError):
+                    query(hours)
+            self.assertFalse(query(1)["memory"]["count"])
+            for age, cpu, rss in [(604801, None, 500), (90000, 4, 125), (3650, 7, 110),
+                                  (600, None, 10), (75, 6, 90), (45, 0, 20), (15, 0, None)]:
+                store.record(scope, end-age, cpu, rss)
+            store.record("different", end-1, 100, 800)
+            data = query(1)
+            self.assertEqual([data["memory"][k] for k in ("peak", "average", "count", "peakAt")],
+                             [90, 40, 3, end-75])
+            self.assertEqual(data["cpu"]["average"], 2)
+            self.assertEqual(query(6)["memory"]["peak"], 110)
+            self.assertEqual(query(24)["memory"]["average"], 57.5)
+            self.assertEqual(query(168)["memory"]["peak"], 125)
+            self.assertEqual(len(query(168)["cpu"]["points"]), 3)
+            self.assertEqual(query(168)["cpu"]["points"][-1]["average"], 2)
+            self.assertEqual(self.host().handle("resource-history", {"hours": 1}), data)
+            with store._database(1) as db:
+                self.assertEqual(db.execute("SELECT min(stamp) FROM resource_samples").fetchone()[0], end-90000)
+            self.service.handle("ui-pref", {"name": "resourceHours", "value": 24})
+            self.assertEqual(self.host().handle("bootstrap", {})["prefs"]["resourceHours"], 24)
+
+    def test_resource_tick_while_paused_and_after_sleep(self):
+        self.service.handle("pause", {"paused": True})
+        store = web_service.resources
+        sampler = self.service.resources
+        with patch.object(store, "time") as clk, patch.object(store.os, "cpu_count", return_value=4), \
+                patch.object(store, "record") as writer:
+            def cycle(t):
+                clk.monotonic.return_value = t
+                clk.process_time.return_value = t/5
+                clk.time.return_value = 1800000000+t
+                self.one_cycle(self.service.patrol)
+            cycle(0)
+            self.assertEqual(writer.call_args.args[-2:], (None, 35.25))
+            cycle(29)
+            self.assertEqual(writer.call_count, 1)
+            cycle(30)
+            self.assertEqual(writer.call_args.args[-2:], (5, 35.25))
+            cycle(300)
+            self.assertIsNone(writer.call_args.args[-2])
+            writer.side_effect = OSError("private")
+            cycle(330)
+            self.assertIn("失败", sampler.problem)
+            self.assertNotIn("private", sampler.problem)
+            self.assertFalse(self.service.problem)
+            writer.side_effect = None
+            cycle(360)
+            self.assertFalse(sampler.problem)
+            self.assertEqual(sampler.stamp, 1800000360)
+            clk.process_time.side_effect = OSError("private")
+            cycle(390)
+            self.assertIn("计数器", sampler.problem)
+            self.assertFalse(self.service.problem)
+        self.scan.assert_not_called()
+
     def test_invalid_settings_never_enable_a_default_scan(self):
         for bad in ('{', '[]', '{"paused":"false"}', '{"start_time":"invalid"}'):
             self.settings_file.write_text(bad, encoding="utf-8")
@@ -99,7 +163,7 @@ class ServiceTests(unittest.TestCase):
         self.alert.return_value = [{"id": "test-only", "name": "模拟任务", "text": "超时",
                                     "at": "2026-12-18T08:00:00"}]
 
-        def work(*, force):
+        def work(*, force, link):
             entered.set()
             release.wait(3)
             return {"ok": True, "fetched": 12, "notifications": notices}
@@ -126,7 +190,7 @@ class ServiceTests(unittest.TestCase):
                 for worker in threads:
                     worker.join(3)
         self.assertFalse(threads[0].is_alive())
-        self.scan.assert_called_once_with(force=True)
+        self.scan.assert_called_once_with(force=True, link=self.service.link)
         self.sync.assert_not_called()
         self.restart.assert_not_called()
         self.alert.assert_called_once_with(notices)
@@ -145,7 +209,7 @@ class ServiceTests(unittest.TestCase):
             self.one_cycle(self.service.patrol)
             self.one_cycle(self.service.patrol)
             start.assert_called_once_with("scheduled")
-        self.scan.assert_called_once_with(force=False)
+        self.scan.assert_called_once_with(force=False, link=self.service.link)
         self.assertIn("未排班", self.service.message)
         self.assertEqual(self.service.status()["next"], "2026-12-18 08:10")
         self.alert.assert_not_called()
@@ -156,6 +220,26 @@ class ServiceTests(unittest.TestCase):
         self.stamp = datetime(2026, 12, 18, 17, 30)
         self.service.reload()
         self.assertEqual(self.service.status()["next"], "2026-12-19 08:00")
+
+    def test_connection_source_survives_restart_but_heartbeat_and_skips_do_not_replace_it(self):
+        self.scan.return_value = {"ok": True, "connectionSource": "fallback"}
+        self.service._work("scheduled")
+        status = self.service.status()
+        self.assertEqual(status["lastSource"], "fallback")
+        self.assertGreater(status["lastSourceAt"], 0)
+        for result in ({"ok": True, "skipped": "off", "connectionSource": "key"},
+                       {"ok": False, "connectionSource": "plugin"}, {"ok": True, "connectionSource": ""}):
+            self.sync.return_value = result
+            self.service._work("sync")
+            self.assertEqual(self.service.status()["lastSource"], "fallback")
+        with patch.object(self.service.link, "snapshot", return_value={}) as snapshot:
+            self.service.handle("status", {"checkPlugin": True})
+            snapshot.assert_called_once_with(True)
+        restored = self.host().status()
+        self.assertEqual(restored["lastSourceAt"], status["lastSourceAt"])
+        self.assertEqual(restored["plugin"]["state"], "unknown")
+        config.env.return_value = "other-profile"
+        self.assertEqual(self.host().status()["lastSource"], "")
 
     def test_save_settings_recomputes_immediately_and_external_changes_reload(self):
         self.stamp = datetime(2026, 12, 18, 8, 4)
@@ -178,8 +262,8 @@ class ServiceTests(unittest.TestCase):
         self.service._work("sync")
         self.assertIn("7", self.service.message)
         self.assertIn("终态", self.service.problem)
-        self.scan.assert_called_once_with(force=True)
-        self.sync.assert_called_once_with()
+        self.scan.assert_called_once_with(force=True, link=self.service.link)
+        self.sync.assert_called_once_with(console=None, link=self.service.link)
         self.sync.return_value = {"ok": True, "skipped": "execution_sync_busy"}
         self.service._work("sync")
         self.assertIn("未执行", self.service.problem)
@@ -208,13 +292,28 @@ class ServiceTests(unittest.TestCase):
         ]}})
         original = (self.root / timeout_cache.REVIEW).read_bytes()
         result = self.service.handle("plans", {})
-        rows = result["rows"]
-        self.assertEqual([r["current"] for r in rows], [0, 55, None])
-        self.assertEqual([rows[0][k] for k in ("samples", "formula", "ai", "draft")], [1, 30, 35, "45"])
+        self.assertIn("groups", result)
+        self.assertFalse(result["connected"])
+        self.assertFalse(result["writable"])
         self.assertNotIn("private", str(result))
         self.assertEqual((self.root / timeout_cache.REVIEW).read_bytes(), original)
         timeout_cache.scope.return_value = "another-session"
-        self.assertEqual(self.service.handle("plans", {})["rows"], [])
+        self.assertEqual(self.host().handle("plans", {})["groups"], [])
+
+    def test_batch_cannot_continue_across_connection_changes(self):
+        epoch = self.service.views.epoch
+        for route in ("batch-mark", "action", "schedule", "analyze"):
+            result = self.service.handle(route, {"batchEpoch": epoch + 1})
+            self.assertEqual(result["state"], "blocked")
+        self.actions.handle.assert_not_called()
+        self.records.handle.assert_not_called()
+        body = {"batchEpoch": epoch, "confirmed": True}
+        self.service.handle("batch-mark", body)
+        self.records.handle.assert_called_once_with("batch-mark", body)
+        self.records.handle.side_effect = web_service.SelectionChanged("private")
+        result = self.service.handle("batch-mark", body)
+        self.assertEqual(result["state"], "blocked")
+        self.assertIn("本批未写入", result["message"])
 
     def test_routes_are_fixed_and_sensitive_operations_require_explicit_choices(self):
         for key, delegate in (("records", self.records), ("settings", self.settings), ("schedule", self.actions)):
@@ -225,11 +324,10 @@ class ServiceTests(unittest.TestCase):
                             ("restart", {}), ("ignore-loops", {}), ("plan-write", {})):
             with self.assertRaises(ValueError):
                 self.service.handle(key, params)
-        self.open_tool.assert_not_called()
         self.restart.assert_not_called()
         web_service.ignore_loop_anomalies.assert_not_called()
-        self.service.handle("desktop", {"key": "plans"})
-        self.open_tool.assert_called_once_with("plans")
+        with self.assertRaises(ValueError):
+            self.service.handle("desktop", {"key": "plans"})
         self.service.handle("preview-loops", {})
         self.service.handle("ignore-loops", {"revision": "v"})
         self.assertEqual(web_service.ignore_loop_anomalies.call_args_list, [call(), call("v")])
@@ -276,3 +374,94 @@ class ServiceTests(unittest.TestCase):
             self.assertNotIn("private", str(exc))
         else:
             self.assertNotIn("private", str(projected))
+
+    def test_cache_and_preferences_survive_without_browser_state(self):
+        self.service.handle("ui-pref", {"name": "runColumns", "value": ["1", "3"]})
+        self.service.handle("ui-pref", {"name": "scope", "value": {"excludeLoop": True, "excludeAdvanced": False}})
+        self.records.handle.return_value = {"rows": [{"name": "测试记录"}]}
+        self.service.handle("records", {"view": "runs", "offset": 0, "limit": 100})
+        self.service.handle("records", {"view": "runs", "q": "do not store"})
+        self.service.views.events([{"name":"测试提醒","at":"2026-12-18T08:00:00"}])
+        reopened = self.host()
+        result = reopened.handle("status", {"includeViews": True})
+        self.assertEqual(result["events"][0]["name"], "测试提醒")
+        self.assertNotIn("local", reopened.status())
+        local = result["local"]
+        self.assertEqual(local["prefs"]["runColumns"], ["1","3"])
+        self.assertEqual(len(local["views"]), 1)
+        self.assertNotIn("do not store", str(local))
+        self.assertNotIn("private", str(local))
+        with self.assertRaises(ValueError):
+            reopened.handle("ui-pref", {"name":"accessKey","value":"private"})
+        with self.assertRaises(ValueError):
+            reopened.handle("cache-clear", {"groups":["history"],"confirm":True})
+        def preview():
+            return reopened.handle("cache-preview", {"groups":["pages"]})["groups"]
+        request = {"groups":["pages"],"confirm":True,"preview":preview()}
+        reopened.views.remember("robots", {}, {"robots":[]}, 0)
+        with self.assertRaises(ValueError):
+            reopened.handle("cache-clear", request)
+        request["preview"] = preview()
+        changed = reopened.handle("cache-clear", request)
+        self.assertEqual(changed["cleared"],2)
+        reopened.views.remember("robots", {}, {"robots":[]}, 0)
+        after = self.host().handle("status", {"includeViews": True})
+        self.assertEqual(after["local"]["views"], [])
+        self.assertEqual(after["local"]["prefs"], local["prefs"])
+        self.assertEqual(after["events"], result["events"])
+
+    def test_restart_blocked_for_ongoing_plan_writes(self):
+        self.service.plans.writing = True
+        with self.assertRaises(ValueError):
+            self.service.handle("restart", {"confirm":True})
+        self.restart.assert_not_called()
+
+    def test_queue_does_not_signal_another_scan(self):
+        self.scan.return_value = {"ok": True, "fetched": 3}
+        self.service._work("scheduled")
+        before = self.service.status()
+        self.actions.tick.return_value = ["waiting"]
+        self.one_cycle(self.service.dispatch)
+        after = self.service.status()
+        self.assertEqual(before["scanSerial"], 1)
+        self.assertEqual(after["scanSerial"], before["scanSerial"])
+        self.assertGreater(after["serial"], before["serial"])
+
+    def test_key_only_stops_plan_connection_before_returning(self):
+        page = self.service.plans
+        page.cache.set("example", None)
+        page.retry_at = 100
+        page.waiting_step = "plans"
+        page.preview = {"token": "example"}
+        self.settings.handle.return_value = {"values": {"yingdao_connection": "key"}}
+        self.service.handle("save-settings", {})
+        self.assertFalse(page.read_token() or page.retry_at or page.waiting_step or page.preview)
+
+    def test_save_old_account_before_key_replacement(self):
+        page = self.service.plans
+        page.save_due = 7
+        with patch.object(page, "persist_review", return_value=False):
+            with self.assertRaisesRegex(ValueError, "草稿保存失败"):
+                self.service.handle("save-settings", {})
+        self.settings.handle.assert_not_called()
+
+    def test_account_change_does_not_reuse_snapshots(self):
+        self.service.views.remember("overview", {}, {"rows":[{"name":"old"}]}, 0)
+        config.env.return_value = "different"
+        self.service.handle("save-settings", {})
+        self.assertEqual(self.service.handle("bootstrap", {})["views"], [])
+
+    def test_previous_draft_is_preserved_before_replace_and_unknown_format_is_protected(self):
+        import json, sqlite3, zlib
+        from contextlib import closing
+        timeout_cache.save_review({"a":{"fields":[{"text":"36","checked":True}]}})
+        timeout_cache.save_review({"a":{"fields":[{"text":"42","checked":False}]}})
+        with closing(sqlite3.connect(self.root / "plan_timeout_revisions.sqlite3")) as db:
+            raw = db.execute("SELECT body FROM revisions WHERE scope=?",("fake-session",)).fetchone()[0]
+            draft = json.loads(zlib.decompress(raw))
+            self.assertEqual(draft["plans"]["a"]["fields"][0], {"text":"36","checked":True})
+        path = self.root / timeout_cache.REVIEW
+        path.write_text("{",encoding="utf-8")
+        with self.assertRaises(ValueError):
+            timeout_cache.save_review({"b":{}})
+        self.assertEqual(path.read_text(),"{")

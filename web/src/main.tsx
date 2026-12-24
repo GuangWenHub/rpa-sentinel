@@ -1573,6 +1573,10 @@ function App() {
           )}
           {page === 0 ? (
             <Overview
+              trend={{
+                days: read<number[]>('trendDays', [0, 1, 2, 3, 4, 5, 6]),
+                choose: (ids) => remember('trendDays', ids),
+              }}
               {...{ mark, scan, busy, scanned, scope, setScope }}
               go={(n, f) => go(n, { ...f, scope })}
               runs={scopedRuns}

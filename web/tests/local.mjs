@@ -68,6 +68,7 @@ try {
     loop_error_threshold: 5,
     read_roster: true,
     ai_backend: 'cli',
+    yingdao_connection: 'fallback',
     ai_api_base_url: '',
     ai_api_model: '',
     codex_model: 'codex',
@@ -105,7 +106,9 @@ try {
   const task = { ...counts, name: '日报', failureRate: 20 }
   const current = new Date().toISOString().slice(0, 7) + '-01'
   const trend = [{ ...counts, start: current, end: current, label: current }]
+  let slowStats = false
   const stats = {
+    detailId: 'snapshot',
     summary: counts,
     today: { ...counts, date: current },
     trends: { day: trend, month: trend, week: trend },
@@ -128,6 +131,7 @@ try {
   let avatar = ''
   let cliFailure = '未找到飞书 CLI，请检查本机安装。'
   let saveFails = false
+  let pluginOnline = true
   let tracking = false
   page.on('pageerror', (error) => problems.push(error.message))
   await context.route('**/*', async (route) => {
@@ -155,6 +159,11 @@ try {
         'stats',
         'stats-rules',
         'clear-stats',
+        'ui-pref',
+        'cache-preview',
+        'cache-clear',
+        'stats-detail',
+        'plugin-version',
       ]
         .map((route) => '/api/' + route)
         .includes(path)
@@ -199,8 +208,44 @@ try {
       snap.revision += '-new'
       return route.fulfill({ json: snap })
     }
-    if (path === '/api/stats')
+    if (path === '/api/ui-pref') return route.fulfill({ json: { saved: true } })
+    if (path === '/api/plugin-version')
+      return pluginOnline
+        ? route.fulfill({ json: { version: '1.6.3', patrol: true } })
+        : route.fulfill({ status: 409, json: { error: '未连接插件' } })
+    if (path === '/api/stats-detail') {
+      assert.equal(body.detailId, 'snapshot')
+      return route.fulfill({
+        json: {
+          total: 1,
+          rows: [
+            {
+              id: 'id',
+              time: Date.now(),
+              name: '统计执行明细测试',
+              robot: 'bot-02',
+              state: '异常',
+              outcome: 'failure',
+              historicalFailure: 1,
+              recovered: 0,
+            },
+          ],
+        },
+      })
+    }
+    if (path === '/api/cache-preview')
+      return route.fulfill({
+        json: {
+          groups: Object.fromEntries(
+            body.groups.map((k) => [k, { count: 2, version: 'cache', statsVersion: 'verified' }]),
+          ),
+        },
+      })
+    if (path === '/api/cache-clear') return route.fulfill({ json: { cleared: 2 } })
+    if (path === '/api/stats') {
+      if (slowStats) await new Promise((resolve) => setTimeout(resolve, 800))
       return route.fulfill({ json: { ...stats, ...body, selectedRpas: body.selected } })
+    }
     if (path === '/api/stats-rules') {
       assert.equal(body.revision, stats.revision)
       stats.rules = body.rules
@@ -312,12 +357,19 @@ try {
   )
   assert.equal(await find('.lr-row').count(), 3)
   assert.match(await find('.lr-row[data-id=three]').innerText(), /待核实/)
+  assert.match(await find('.lr-row[data-id=three]').innerText(), /平台状态未识别/)
   await flag('one', 'watch').check()
   await flag('one', 'down').check()
   await flag('two', 'evening').check()
   await toggle('开启机器人监测').check()
   await toggle('Windows 桌面提醒').check()
   await toggle('18:00 飞书加急提醒').check()
+  const observe = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  Object.assign(fixture.robots[0], { status: 'running', online: true })
+  await observe()
+  await find('.lr-row[data-id=one]').filter({ hasText: '运行中' }).waitFor()
+  assert.ok(await flag('one', 'watch').isChecked())
+  assert.deepEqual(requests('robots').at(-1).body, { poll: true })
   fixture.robots.reverse()
   fixture.events = [{ time: '2026-12-18 17:10:00', message: '测试事件' }]
   await button('刷新记录').click()
@@ -348,6 +400,13 @@ try {
     ],
   })
   await page.getByLabel('搜索机器人', { exact: true }).fill('')
+  await find('.lr-warning').filter({ hasText: '90 秒' }).waitFor()
+  fixture.updatedAt = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 19).replace('T', ' ')
+  await observe()
+  await find('.lr-row[data-id=one] .badge.green').waitFor()
+  assert.match(await find('.lr-page .heading').innerText(), /每 30 秒/)
+  assert.equal(requests('robots').filter((r) => r.body.refresh).length, 1)
+  if (process.env.CAPTURE) await page.screenshot({ path: 'dist/live-robots.png' })
   saveFails = true
   await toggle('开启机器人监测').uncheck()
   await button('保存监测设置').click()
@@ -417,7 +476,15 @@ try {
   assert.equal(saved.values.retry_timeout_minutes, 12)
   assert.deepEqual(saved.values.loop_task_names, ['日报', '采购'])
   await button('影刀连接').click()
+  await find('.cfg-plugin-heading h3').filter({ hasText: '尚未检测' }).waitFor()
+  await button('检测已连接插件').click()
+  await find('.cfg-plugin-heading h3').filter({ hasText: '已连接 v1.6.3' }).waitFor()
+  assert.match(await find('.cfg-plugin-result').innerText(), /已允许读取巡检历史/)
   await gap('credentials')
+  pluginOnline = false
+  await button('检测已连接插件').click()
+  await find('.cfg-plugin-heading h3').filter({ hasText: '未能确认版本' }).waitFor()
+  assert.doesNotMatch(await find('.cfg-plugin').innerText(), /1\.6\.3/)
   await field('Access Key ID').fill('fake')
   await field('Access Key Secret').fill('pair')
   page.on('dialog', (d) => d.accept())
@@ -428,6 +495,17 @@ try {
   await nav('运行统计')
   await page.locator('.st-rank button').first().waitFor()
   await gap('stats')
+  await page.locator('.st-rank button').first().click()
+  await page.getByText('统计执行明细测试').waitFor()
+  assert.equal(requests('stats-detail').at(-1).body.name, '日报')
+  await page.getByTitle('关闭统计明细').click()
+  slowStats = true
+  await nav('运行看板')
+  await nav('运行统计')
+  await page.locator('.view-progress').waitFor()
+  assert.ok(await page.locator('.st-rank button').first().isVisible(), '统计刷新期间显示上次结果')
+  await page.locator('.view-progress').waitFor({ state: 'hidden' })
+  slowStats = false
   await button('全部 RPA').click()
   await field('日报').check()
   await page.getByPlaceholder('搜索 RPA 名称').fill('采购')
@@ -446,12 +524,39 @@ try {
     await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('fake-key')),
     false,
   )
-  const last = requests('clear-stats')
-  assert.equal(last.at(-1).body.version, 'cache')
+  const last = requests('cache-clear')
+  assert.equal(requests('cache-preview').length, 1)
+  assert.deepEqual(last.at(-1).body.groups, ['statistics'])
+  assert.equal(last.at(-1).body.preview.statistics.statsVersion, 'verified')
+  assert.equal(last.at(-1).body.preview.statistics.version, 'cache')
   assert.equal(last.at(-1).body.confirm, true)
 
-  console.log('巡检设置、AI 与影刀凭据遮盖、任务筛选、统计口径和缓存确认模拟通过。')
+  await page.getByTitle('取消本次口径修改').click()
+  await nav('巡检设置')
+  await button('本地缓存').click()
+  assert.equal(await page.getByRole('heading', { name: '本地缓存', exact: true }).count(), 1)
+  await field('飞书资料').check()
+  await page.getByRole('checkbox', { name: '运行统计', exact: true }).uncheck()
+  await button('预览清除范围').click()
+  await button('确认清除 4 份缓存').waitFor()
+  await gap('cache')
+  assert.deepEqual(requests('cache-preview').at(-1).body.groups, ['pages', 'profile'])
+  await button('取消').click()
+  await button('预览清除范围').waitFor()
+  assert.equal(requests('cache-clear').length, 1, '取消清理必须保留资料和页面快照')
+  assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0])
+  console.log('巡检设置、插件实测版本与断开、AI 与影刀凭据遮盖、任务筛选、统计口径和缓存预览取消模拟通过。')
   assert.equal(requests('session').length, 1)
+  const noticePage = await context.newPage()
+  const beforeWatch = requests('watch').length
+  await noticePage.goto(origin + '/#sentinel=' + ticket + '&page=robots')
+  await noticePage.locator('.lr-events').waitFor({ timeout: 5000 })
+  assert.equal(new URL(noticePage.url()).hash, '')
+  assert.equal(requests('watch').length, beforeWatch)
+  await noticePage.locator('.yd-status').click()
+  await noticePage.getByRole('button', { name: '影刀连接设置', exact: true }).click()
+  await noticePage.locator('.cfg-sources').waitFor({ timeout: 5000 })
+  await noticePage.close()
   assert.deepEqual(problems, [])
   console.log('机器人名单、保存预览、取消、只读刷新、失败待核实与布局模拟通过。未使用外网或真实助手。')
 } finally {

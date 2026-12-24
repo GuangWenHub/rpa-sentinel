@@ -93,6 +93,40 @@ class WebSettingsTests(TestCase):
         self.assertEqual(config.env("CODEX_MODEL"), "test-model")
         self.assertEqual(config.load_settings()["ai_api_base_url"], base)
 
+    def test_upgrade_modes_and_plugin_probe(self):
+        self.settings.write_text('{"frequency_minutes":20}')
+        self.assertEqual(self.get()["values"]["yingdao_connection"], "fallback")
+        for mode in ("key", "plugin", "fallback"):
+            saved = self.handle("save-settings", self.payload(yingdao_connection=mode))
+            self.assertEqual(saved["values"]["yingdao_connection"], mode)
+            config.save_settings({"frequency_minutes": 20})
+            self.assertEqual(config.load_settings()["yingdao_connection"], mode)
+        with self.assertRaises(ValueError):
+            self.handle("save-settings", self.payload(yingdao_connection="unsafe"))
+        with patch.object(web_settings, "plugin_version", return_value={"version": "1.6.0", "patrol": True}) as check:
+            with self.assertRaises(ValueError):
+                self.handle("plugin-version", {"url": "bad"})
+            self.assertEqual(self.handle("plugin-version", {})["version"], "1.6.0")
+            check.assert_called_once_with()
+
+    def test_confirmed_cli_initialization_never_echoes_output_or_switches_backend(self):
+        with patch.object(web_settings.codex_ai, "initialize_analysis_session") as run:
+            for args in ({}, {"confirmed": 1}, {"confirmed": True, "prompt": "extra"}):
+                with self.assertRaises(ValueError):
+                    self.handle("init-ai", args)
+            self.settings.write_text('{"ai_backend":"api"}')
+            with self.assertRaisesRegex(ValueError, "CLI"):
+                self.handle("init-ai", {"confirmed": True})
+            run.assert_not_called()
+            self.settings.write_text('{}')
+            run.side_effect = ai_backend.AIUnavailable("private-output")
+            with self.assertRaises(ValueError) as caught:
+                self.handle("init-ai", {"confirmed": True})
+            self.assertNotIn("private-output", str(caught.exception))
+            run.side_effect = None
+            run.return_value = {"ok": True, "schemaValidated": True, "extra": "private-output"}
+            self.assertEqual(set(self.handle("init-ai", {"confirmed": True})), {"message"})
+
     def test_test_connection_sends_no_business_payload(self):
         request = {"base": "https://example.invalid/v1", "model": "model", "key": "fake-key"}
         with patch.object(ai_backend, "_chat", return_value="ok") as send:

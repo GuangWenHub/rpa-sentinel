@@ -4,6 +4,7 @@ from datetime import datetime, time, timedelta, timezone
 from time import monotonic, sleep
 
 from .plan_timeout import ConsoleRateLimited, LoginExpired
+from .failure_timeline import observation
 
 BEIJING = timezone(timedelta(hours=8))
 
@@ -51,6 +52,7 @@ class ConsoleRetryLookup:
         self.last_call = 0.0
         self.apps_by_day = {}
         self.failures = 0
+        self.verified_children = defaultdict(dict)
 
     def _guard(self):
         if self.calls >= 180:
@@ -129,7 +131,23 @@ class ConsoleRetryLookup:
                 self.session.iter_instance_jobs(instance, machine, self._guard))}
             for uid in ids:
                 root = roots.get(uid)
-                if root is not None and (child := _latest_child(root)):
+                if root is None:
+                    continue
+                # The list may establish membership without being orderable.
+                # Keep only a same-app child or a child with matching cached identity.
+                app = located[uid][0]["robotUuid"]
+                retries = root.get("retryList")
+                if isinstance(retries, list):
+                    for row in retries:
+                        child = row.get("jobUuid") if isinstance(row, dict) else None
+                        if not isinstance(child, str) or not child or uid == child or len(child) > 200:
+                            continue
+                        identities = {value for value in (self.known_apps.get(child), row.get("robotUuid"))
+                                      if isinstance(value, str) and value}
+                        if identities == {app}:
+                            item = {**row, "status": row.get("jobStatus") or row.get("status")}
+                            self.verified_children[uid][child] = observation(item)
+                if child := _latest_child(root):
                     matches[uid] = {"kind": "retry_list", "jobUuid": child, "originalInstanceUuid": instance}
         self._followed_instances(located, matches)
 

@@ -46,6 +46,34 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(row["job"]["status"], "error")
         self.assertEqual(row["analysis"], {"summary": "original analysis"})
 
+    def test_console_preserves_inline_failure_from_uncached_retry_list(self):
+        row, console, client = anomaly("old"), Mock(), Mock()
+        console.iter_application_history.return_value = [
+            {"jobUuid": "old", "sceneInstUuid": "original", "robotClientUuid": "machine"}]
+        console.iter_instance_jobs.return_value = [{"jobUuid": "old", "retryList": [
+            {"jobUuid": "early", "startTime": "2026-10-10 11:10:00", "robotUuid": "app",
+             "jobStatus": "error", "jobRemark": "导出异常 token=private", "screenshotUrl": "private"},
+            {"jobUuid": "final", "startTime": "2026-10-10 11:20:00"}]}]
+        client.query_job.return_value = job("final")
+        recovery.reconcile_console_retries([row], {}, console_recovery.ConsoleRetryLookup(console), client)
+        client.query_job.assert_called_once_with("final")
+        self.assertEqual(row["consoleRetries"]["early"][0]["summary"], "导出异常 …")
+        self.assertNotIn("private", str(row))
+        self.assertTrue(row["resolved"])
+
+    def test_console_time_ambiguity_preserves_only_verified_app_links(self):
+        row, console, client = anomaly("old"), Mock(), Mock()
+        console.iter_application_history.return_value = [
+            {"jobUuid": "old", "sceneInstUuid": "original", "robotClientUuid": "machine"}]
+        console.iter_instance_jobs.return_value = [{"jobUuid": "old", "retryList": [
+            {"jobUuid": "a"}, {"jobUuid": "b"}, {"jobUuid": "c"}, {"jobUuid": "missing"}]}]
+        lookup = console_recovery.ConsoleRetryLookup(console, [job("a"), job("b"), {**job("c"), "robotUuid": "other"}],
+            now=datetime(2026, 12, 20, tzinfo=console_recovery.BEIJING))
+        recovery.reconcile_console_retries([row], {}, lookup, client)
+        self.assertEqual(row["consoleRetries"], {"a": [], "b": []})
+        self.assertFalse(row["resolved"])
+        client.query_job.assert_not_called()
+
     def test_followed_instance_requires_platform_link_and_unique_matching_apps(self):
         def app(uid, instance):
             return {"jobUuid": uid, "sceneInstUuid": instance, "robotUuid": "app"}
@@ -327,6 +355,7 @@ class ScanIntegrationTests(unittest.TestCase):
             self.assertEqual(factory.return_value.query_job.call_args.args[0], failed_id)
 
     def test_manual_sync_preserves_concurrent_handling_and_does_not_scan_or_ai(self):
+        self.enterContext(patch.object(monitor, "load_settings", return_value={"yingdao_connection": "key"}))
         with tempfile.TemporaryDirectory() as directory, patch.object(storage, "DATA_DIR", Path(directory)), patch.object(storage, "ensure_layout"), patch.object(monitor, "YingdaoClient") as factory, patch.object(monitor, "analyze") as ai:
             storage.write_ndjson("anomalies.ndjson", [anomaly("a"), anomaly("b"), anomaly("c")])
             storage.write_json("monitor_state.json", {"completedThrough": "keep"})

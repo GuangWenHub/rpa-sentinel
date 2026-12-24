@@ -42,6 +42,43 @@ class ActiveTrackingTests(unittest.TestCase):
     def scan(self):
         return monitor.run_scan(force=True, analyze_ai=False)
 
+    def test_repeated_failures_record_each_end_without_renotifying(self):
+        from rpa_monitor.web_records import WebRecords
+        first = {**job(status="error"), "remark": "第一份报错", "endTime": "2026-10-18 07:54:00"}
+        second = {**first, "remark": "第二份报错", "endTime": "2026-10-18 09:00:00"}
+        self.client.list_jobs.return_value = [first]
+        self.client.query_job.side_effect = [first, second, second, job(status="finish")]
+        self.assertEqual(len(self.scan()["notifications"]), 1)
+        self.client.list_jobs.return_value = []
+        for _ in range(3):
+            self.assertEqual(self.scan()["notifications"], [])
+        row, = storage.read_ndjson("anomalies.ndjson")
+        self.assertTrue(row["resolved"])
+        self.assertEqual(row["job"]["remark"], "第一份报错")
+        trace = WebRecords().handle("timeline", {"id": "old-run"})
+        self.assertEqual([x["summary"] for x in trace["events"]], ["第一份报错", "第二份报错"])
+        self.client.retry_job.assert_not_called()
+
+    def test_tracked_retry_screenshot_only_uses_fresh_detail(self):
+        first = {**job(status="error"), "remark": "第一次", "endTime": "2026-10-18 07:54:00",
+                 "screenshotUrl": "test://first"}
+        second = {**job(status="error"), "remark": "第二次", "endTime": "2026-10-18 09:00:00",
+                  "screenshotUrl": "test://next"}
+        third = {**job(status="error"), "endTime": "2026-10-18 09:30:00"}
+        self.client.list_jobs.return_value = [first]
+        self.client.query_job.side_effect = [first, job(), second, job(), third]
+        self.client.download_screenshot.return_value = "example.png"
+        self.scan()
+        self.client.list_jobs.return_value = []
+        for _ in range(4):
+            self.scan()
+        calls = self.client.download_screenshot.call_args_list
+        self.assertEqual([c.args[0] for c in calls], ["test://first", "test://next"])
+        self.assertNotEqual(calls[0].args[1], calls[1].args[1])
+        row, = storage.read_json("run_records.json", [])
+        self.assertEqual(len(row["failureEvents"]), 3)
+        self.assertNotIn("image", row["failureEvents"][-1])
+
     def test_missing_first_picture_is_backfilled_once_on_manual_sync(self):
         first = {**job(status="error"), "endTime": "2026-10-18 07:45:00"}
         self.client.list_jobs.return_value = [first]

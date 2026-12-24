@@ -121,4 +121,22 @@ class StatisticsTests(unittest.TestCase):
             self.assertEqual(storage.read_json("run_records.json", [])[0]["jobUuid"], "a")
 
 
+    def test_web_drilldown_matches_counts_and_never_returns_raw_input(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(storage,"DATA_DIR",Path(folder)), patch.object(storage,"ensure_layout"):
+            rows = [dict(job(str(i),"error"), password="redacted-test", robotClientName="bot-02") for i in range(57)]
+            rows.append(job("b","finish",name="B"))
+            storage.write_json("run_records.json", rows)
+            r = stats.report("2026-11-01", "2026-11-01", with_samples=True)
+            body = {"detailId":r["detailId"],"start":r["start"],"end":r["end"],"outcome":"failure"}
+            results = stats.details(body)
+            self.assertEqual(results["total"], r["summary"]["failure"])
+            self.assertEqual(len(results["rows"]),50)
+            self.assertEqual(len(stats.details({**body, "offset":50})["rows"]),7)
+            self.assertNotIn("redacted-test", str(results))
+            self.assertEqual(stats.details({**body,"name":"B"})["total"], 0)
+            stats.clear_cache(stats.clear_cache()["version"])
+            with self.assertRaises(ValueError):
+                stats.details(body)
+
+
 if __name__ == "__main__": unittest.main()

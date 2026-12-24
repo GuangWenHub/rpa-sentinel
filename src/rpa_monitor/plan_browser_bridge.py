@@ -191,6 +191,9 @@ class BrowserUnavailable(Exception):
 class ReadBridge(PlanBrowserBridge):
     """Each signed challenge covers one bounded, replayable read, never a login grant."""
 
+    allowed_paths = PLAN_READ_PATHS
+    channel = "plans"
+
     def __init__(self, port=PORT, *, identity=None, retry_until=0):
         self.retry_until = retry_until
         self.identity = identity or DesktopIdentity()
@@ -234,7 +237,7 @@ class ReadBridge(PlanBrowserBridge):
             return 200, {"ok": True}
 
     def exchange(self, path, payload, query, stop, timeout=75):
-        if path not in PLAN_READ_PATHS:
+        if path not in self.allowed_paths:
             raise PermissionError("自动连接仅可读取计划与历史")
         with self.condition:
             if self.pending or self.closed or stop.is_set():
@@ -244,7 +247,8 @@ class ReadBridge(PlanBrowserBridge):
                 deadline = min(deadline, self.retry_until)
                 if deadline <= monotonic():
                     raise BrowserUnavailable("offline")
-            self.pending = dict(id=secrets.token_urlsafe(24), path=path, payload=payload, query=query)
+            self.pending = dict(id=secrets.token_urlsafe(24), path=path, payload=payload, query=query,
+                                channel=self.channel)
             self.lease = 0
             self.condition.notify_all()
             try:

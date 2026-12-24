@@ -88,6 +88,14 @@ class PaginationTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             repeated.list_jobs("begin", "end")
 
+    def test_overlapping_pages_preserve_each_error_before_same_id_finish(self):
+        one = {**job(1, "error"), "endTime": "2026-10-10 12:55:00", "remark": "首次"}
+        two = {**one, "endTime": "2026-10-10 13:03:00", "remark": "再次"}
+        client = client_with_pages([page([one], True, "x"), page([one, two], True, "y"), page([job(1)])])
+        current, = client.list_jobs("begin", "end")
+        self.assertEqual(current["status"], "finish")
+        self.assertEqual([e["summary"] for e in current["failureEvents"]], ["首次", "再次"])
+
     def test_empty_terminal_page_is_successful(self):
         client = client_with_pages([page([])])
         self.assertEqual(client.list_jobs("begin", "end"), [])

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import type { Row } from './LiveRecords'
 import { CalendarClock, Clock3, RotateCcw, Timer, Undo2, X } from 'lucide-react'
 import { scheduleTime, TimeFields, stamp, type ScheduleTime } from './scheduleTime'
 import './scheduled.css'
@@ -62,42 +63,364 @@ type Item = {
     active?: boolean
   }
 }
-type Result = { state?: Item['state']; message: string; summary?: string; suggestions?: string[] }
+type Result = {
+  state?: Item['state']
+  message: string
+  summary?: string
+  suggestions?: string[]
+}
 type Props = {
   api: <T>(route: string, body?: Record<string, unknown>) => Promise<T>
   notify: (s: string) => void
   refresh: () => void
   close: () => void
   action: LiveAction
-  row?: {
-    id: string
-    name: string
-    robot: string
-    state: string
-    currentState?: string
-    hasIssue?: boolean
-    recovered?: boolean
-    mark: string
-    revision: string
-    summary: string
-  }
+  row?: Row
 }
 
-type Mode = 'now' | 'idle' | 'timed'
+// Selection never contains a filter or an implicit "all". Each action receives a frozen list.
+type LocalMark = Row['mark'] | '恢复'
+type RemoteKind = 'retry' | 'stop' | 'again' | 'analyze'
+export type SelectionAction = LocalMark | RemoteKind
+export type Receipt = { id: string; mark: Row['mark']; revision: string }
+export type Selection = { action: SelectionAction; rows: Row[]; epoch: number }
+const remoteNames = {
+  retry: '异常重试',
+  again: '再次执行',
+  stop: '停止任务',
+  analyze: 'AI 分析',
+}
+const isRemote = (op: SelectionAction): op is RemoteKind => Object.hasOwn(remoteNames, op)
+export const operationLabel = (op: SelectionAction) =>
+  isRemote(op)
+    ? remoteNames[op]
+    : op === '回收站'
+      ? '移入回收站'
+      : op === '恢复'
+        ? '恢复记录'
+        : op === '待处理'
+          ? '改回待处理'
+          : op
 
-function RetryMode({ mode, choose }: { mode: Mode; choose: (mode: Mode) => void }) {
+export function ineligible(r: Row, op: SelectionAction, timed = false): string {
+  const current = r.currentState || r.state
+  if (op === '恢复') return r.mark === '回收站' ? '' : '已恢复'
+  if (r.mark === '回收站') return '已回收'
+  if (!isRemote(op)) return r.mark === op ? '处理状态相同' : ''
+  if (!r.live) return '缺少当前执行'
+  if (op === 'analyze') return r.loop ? '循环任务跳过 AI' : !r.hasIssue ? '无异常记录' : ''
+  if (r.retrying) return '已在重试'
+  if (op === 'stop')
+    return current === '运行中' || (!timed && current === '等待调度')
+      ? ''
+      : timed
+        ? '仅运行中可定时停止'
+        : '不可停止'
+  if (op === 'again') return ['完成', '异常', '已停止'].includes(current) ? '' : '执行尚未结束'
+  if (r.recovered) return '已恢复'
+  if (r.mark !== '待处理') return '已处理'
+  return r.hasIssue && current === '异常' ? '' : '非待处理异常'
+}
+
+type Outcome = { label: string; note?: string }
+type BatchReply = { state?: string; message: string; items?: Receipt[] }
+const dispositions: Record<string, string> = {
+  accepted: '已受理',
+  waiting: '已预约',
+  rejected: '未受理',
+  skipped: '已跳过',
+  blocked: '未执行',
+  unknown: '待核实',
+}
+type Mode = 'now' | 'timed' | 'idle'
+function TriggerMode({
+  mode,
+  choose,
+  verb,
+  retry,
+  batch = false,
+}: {
+  mode: Mode
+  choose: (v: Mode) => void
+  verb: string
+  retry: boolean
+  batch?: boolean
+}) {
   return (
-    <div className="schedule-kinds" role="group" aria-label="重试时机">
-      <button title="确认后立即重试" aria-pressed={mode === 'now'} onClick={() => choose('now')}>
-        立即重试
+    <div className="schedule-kinds" role="group" aria-label={batch ? '批量触发条件' : '重试时机'}>
+      <button title={'确认后立即' + verb} aria-pressed={mode === 'now'} onClick={() => choose('now')}>
+        立即{verb}
       </button>
-      <button title={ops.idle.description} aria-pressed={mode === 'idle'} onClick={() => choose('idle')}>
-        空闲后重试
-      </button>
-      <button title="按延迟分钟或指定时刻重试" aria-pressed={mode === 'timed'} onClick={() => choose('timed')}>
-        定时重试
+      {retry && (
+        <button title={ops.idle.description} aria-pressed={mode === 'idle'} onClick={() => choose('idle')}>
+          空闲后重试
+        </button>
+      )}
+      <button
+        title="按延迟分钟或指定日期、时刻执行一次"
+        aria-pressed={mode === 'timed'}
+        onClick={() => choose('timed')}
+      >
+        定时{verb}
       </button>
     </div>
+  )
+}
+
+export function SelectionDialog({
+  selection,
+  api,
+  close,
+  finish,
+  stale,
+}: {
+  selection: Selection
+  api: Props['api']
+  close: () => void
+  finish: (saved: Receipt[]) => void
+  stale: boolean
+}) {
+  const { rows, action: op, epoch } = selection
+  const modal = useRef<HTMLDialogElement>(null)
+  const halted = useRef(false)
+  const sent = useRef(false)
+  const [phase, change] = useState<'preview' | 'busy' | 'done'>('preview')
+  const [mode, choose] = useState<Mode>('now')
+  const [input, update] = useState<ScheduleTime>({ delay: '10' })
+  const [now, tick] = useState(Date.now)
+  const [outcomes, show] = useState(new Map<string, Outcome>())
+  const [stop, requestStop] = useState(false)
+  const [note, report] = useState('')
+  const local = !isRemote(op),
+    ai = op === 'analyze'
+  const timed = mode === 'timed'
+  const issue = timed ? scheduleTime(input, now).issue : ''
+  const busy = phase === 'busy',
+    done = phase === 'done'
+  const label = operationLabel(op)
+  const kind = mode === 'idle' ? 'idle' : op
+  const eligible = rows.filter((r) => !ineligible(r, op, timed))
+  const verb = op === 'retry' ? '重试' : op === 'stop' ? '停止' : label
+  const title =
+    mode === 'idle'
+      ? '空闲后重试'
+      : timed
+        ? '定时' + verb
+        : op === '已解决' || op === '无需处理'
+          ? '标为' + label
+          : label
+  const description = local
+    ? op === '回收站'
+      ? '移入本机回收站，保留期内可恢复。'
+      : op === '恢复'
+        ? '恢复至回收前的处理状态。'
+        : '只更新本机处理状态，保留原异常与执行记录。'
+    : ai
+      ? '逐条将异常信息和可用截图交给已配置的模型。仅保存分析，可能消耗模型额度。'
+      : ops[mode === 'idle' ? 'idle' : op].description
+  useEffect(() => {
+    halted.current = false
+    const dialog = modal.current!
+    dialog.showModal()
+    return () => {
+      halted.current = true
+      dialog.close()
+    }
+  }, [])
+  useEffect(() => {
+    if (!timed || phase !== 'preview') return
+    tick(Date.now())
+    const timer = window.setInterval(() => tick(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [timed, phase])
+  const dismiss = () => {
+    if (!busy) close()
+  }
+  async function submit() {
+    if (sent.current || stale || !eligible.length || (timed && scheduleTime(input, Date.now()).issue)) return
+    sent.current = true
+    change('busy')
+    const progress = new Map<string, Outcome>()
+    const showResult = (row: Row, label: string, note = '') => {
+      progress.set(row.id, { label, note })
+      show(new Map(progress))
+    }
+    let saved: Receipt[] = []
+    const common = { confirmed: true, batchEpoch: epoch }
+    try {
+      if (local) {
+        const items = eligible.map(({ id, revision }) => ({ id, revision }))
+        const reply = await api<BatchReply>('batch-mark', {
+          ...common,
+          items,
+          mark: op,
+        })
+        if (reply.state === 'blocked') {
+          report(reply.message)
+          return
+        }
+        const result = reply.items
+        if (
+          !result ||
+          result.length !== items.length ||
+          result.some((x, i) => x.id !== items[i].id || !x.revision)
+        )
+          throw new Error('没有收到完整回执，请刷新核对。')
+        saved = result
+        for (const item of saved) progress.set(item.id, { label: '已保存', note: item.mark })
+        show(new Map(progress))
+      } else {
+        // Keep the existing one-ticket/one-execution contract. Never auto-replay an uncertain write.
+        for (const row of eligible) {
+          if (halted.current) break
+          showResult(row, '核对中')
+          try {
+            const result = await api<BatchReply>(ai ? 'analyze' : mode === 'now' ? 'action' : 'schedule', {
+              ...common,
+              id: row.id,
+              revision: row.revision,
+              ticket: crypto.randomUUID(),
+              ...(!ai ? { kind, state: row.currentState || row.state } : {}),
+              ...(timed ? { time: input } : {}),
+            })
+            const status = result.state || ''
+            if (ai && !status && result.message) showResult(row, '已分析', result.message)
+            else {
+              const outcome = Object.hasOwn(dispositions, status) ? dispositions[status] : '待核实'
+              showResult(row, outcome, result.message)
+              if (outcome === '待核实' || status === 'blocked' || status === 'rejected') {
+                report('已停止后续提交，请核对本条结果。')
+                break
+              }
+            }
+          } catch (err) {
+            showResult(row, '待核实', (err as Error).message)
+            report('本次结果未确认，未继续提交或重发。')
+            break
+          }
+        }
+      }
+    } catch (err) {
+      report((err as Error).message)
+      for (const row of eligible) progress.set(row.id, { label: '待核实' })
+      show(new Map(progress))
+    } finally {
+      change('done')
+      finish(saved)
+    }
+  }
+  const summary = new Map<string, number>()
+  const details = rows.map((row) => {
+    const skip = ineligible(row, op, timed)
+    const result =
+      outcomes.get(row.id) ??
+      (skip
+        ? { label: '已跳过', note: skip }
+        : { label: done ? '未执行' : busy ? '等待中' : '待确认', note: '' })
+    summary.set(result.label, (summary.get(result.label) || 0) + 1)
+    return { row, result }
+  })
+  return (
+    <dialog
+      ref={modal}
+      className="popup live-actions live-batch"
+      aria-label={'批量' + label}
+      onCancel={(e) => {
+        e.preventDefault()
+        dismiss()
+      }}
+      onClick={(e) => {
+        if (e.target === modal.current) dismiss()
+      }}
+    >
+      <section>
+        <header>
+          <h2>
+            批量{op === '已解决' || op === '无需处理' ? '标为' + label : label} · {rows.length} 条
+          </h2>
+          <button className="icon-btn" title="关闭批量操作" disabled={busy} onClick={dismiss}>
+            <X size={18} />
+          </button>
+        </header>
+        <div className="scheduled-panel">
+          <div className="schedule-content">
+            {phase === 'preview' && !local && !ai && (
+              <TriggerMode mode={mode} choose={choose} verb={verb} retry={op === 'retry'} batch />
+            )}
+            {phase === 'preview' && timed && <TimeFields input={input} now={now} update={update} />}
+            <p>
+              {phase === 'preview'
+                ? description
+                : title +
+                  ' · ' +
+                  (local ? '本机操作' : ai ? '仅保存分析' : '受理或预约后请同步核对实际执行结果。')}
+            </p>
+            <strong role="status">{[...summary].map(([name, n]) => name + ' ' + n).join('　')}</strong>
+            {(note || (stale && phase === 'preview') || stop) && (
+              <p role="alert">
+                {note ||
+                  (stop
+                    ? '已停止后续提交，正在处理的请求不会撤回。'
+                    : '列表已变化或正在刷新，请返回重新核对。')}
+              </p>
+            )}
+            <div className="batch-items">
+              {details.map(({ row: r, result }) => (
+                <div key={r.id} className="batch-item">
+                  <div>
+                    <b title={'执行 ID ' + r.id}>{r.name || '未命名应用'}</b>
+                    <small>
+                      {[
+                        r.robot || '未知机器人',
+                        r.time
+                          ? stamp(r.time) + ':' + String(new Date(r.time).getSeconds()).padStart(2, '0')
+                          : '',
+                        r.currentState || r.state,
+                        r.hasIssue && r.mark,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </small>
+                    {result.note && <p>{result.note}</p>}
+                  </div>
+                  <span data-result={result.label}>{result.label}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+          <footer className="actions">
+            {busy ? (
+              !local && (
+                <button
+                  className="btn"
+                  disabled={stop}
+                  onClick={() => {
+                    halted.current = true
+                    requestStop(true)
+                  }}
+                >
+                  停止后续提交
+                </button>
+              )
+            ) : (
+              <button className="btn" onClick={dismiss}>
+                {done ? '完成' : '取消'}
+              </button>
+            )}
+            {!done && (
+              <button
+                className={'btn ' + (op === 'stop' || op === '回收站' ? 'la-stop' : 'primary')}
+                disabled={busy || !!issue || !eligible.length || stale}
+                onClick={submit}
+                title={issue || '仅提交以上符合条件的勾选项'}
+              >
+                {busy ? '处理中…' : '确认' + title + ' ' + eligible.length + ' 条'}
+              </button>
+            )}
+          </footer>
+        </div>
+      </section>
+    </dialog>
   )
 }
 
@@ -182,7 +505,10 @@ function History({
   async function cancel(ticket: string) {
     wait(true)
     try {
-      const response = await api<Result>('cancel-schedule', { ticket, confirmed: true })
+      const response = await api<Result>('cancel-schedule', {
+        ticket,
+        confirmed: true,
+      })
       notify(response.message)
       refresh()
       reload((v) => v + 1)
@@ -292,7 +618,7 @@ export function LiveActions({ api, action, row, refresh, notify, close }: Props)
   const kinds: Kind[] =
     current === '运行中'
       ? ['stop']
-      : current === '异常' && row?.mark === '待处理' && row.hasIssue !== false && !row.recovered
+      : row && !ineligible(row, 'retry')
         ? ['retry', 'idle', 'again']
         : ['again']
   const [chosen, choose] = useState<Kind>(kinds.includes('idle') ? 'idle' : kinds[0])
@@ -408,12 +734,14 @@ export function LiveActions({ api, action, row, refresh, notify, close }: Props)
                 ) : (
                   <>
                     {retrying && (
-                      <RetryMode
+                      <TriggerMode
                         mode={mode}
                         choose={(value) => {
                           report('')
                           setMode(value)
                         }}
+                        verb="重试"
+                        retry
                       />
                     )}
                     {action === 'schedule' && (

@@ -127,30 +127,25 @@ class PlanSessionTests(unittest.TestCase):
 
 
 class PlanTimeoutConnectionTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        from PySide6.QtWidgets import QApplication
-        cls.app = QApplication.instance() or QApplication([])
-
     def test_browser_connection_is_reused_and_cleared_explicitly(self):
-        from app.plan_timeout_page import PlanTimeoutPage
+        from rpa_monitor.web_plans import WebPlans
         cache = ConsoleSessionCache()
         bridge = Mock()
         bridge.result.return_value = {"session": {"token": "synthetic-token", "expiresAt": None}}
-        with patch("app.plan_timeout_page.PlanBrowserBridge", return_value=bridge) as create_bridge:
-            page = PlanTimeoutPage(cache=cache)
+        with patch("rpa_monitor.web_plans.PlanBrowserBridge", return_value=bridge) as create_bridge:
+            page = WebPlans(cache=cache)
             with patch.object(page, "load_plans") as read:
                 page.connect_browser()
                 page.poll()
                 read.assert_not_called()
-                self.assertTrue(page.refresh.isEnabled())
+                self.assertTrue(page.idle)
             self.assertTrue(create_bridge.call_args.args[0]["authOnly"])
             create_bridge.assert_called_once()
-            self.assertNotIn("synthetic-token", page.connection.text())
+            self.assertNotIn("synthetic-token", page.status["connection"])
             self.assertEqual(cache.get(), "synthetic-token")
             page.clear_session()
             self.assertEqual(cache.get(), "")
-            page.deleteLater()
+            page.shutdown()
 
 
 class ConsoleHistoryTransportTests(unittest.TestCase):

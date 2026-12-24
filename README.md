@@ -22,11 +22,12 @@
 | 你想做什么 | 从哪里开始 |
 | --- | --- |
 | 找出最近七天出错最集中的时段 | 运行看板 · 半小时热力图、任务明细、重试进度 |
-| 处理一次失败并保留原始证据 | 异常管理 · 摘要、截图、AI 分析、同步、已解决、回收站 |
-| 让异常等原机器人空闲再重试 | 执行记录 · 立即操作、定时管理、撤销待执行的预约 |
+| 处理一批异常并保留原始证据 | 异常管理 · [逐次异常时间线](./GUIDE.md#异常历程)、本页多选、批量标记、AI 分析、同步、回收站与恢复 |
+| 选择何时重试异常 | 异常管理和执行记录 · 单条或批量选择立即、定时、空闲后重试，在[定时管理](./GUIDE.md#定时管理)查看与撤销预约。执行记录还可停止任务、再次执行 |
+| 查看后台进程的资源峰值 | [系统监控](./GUIDE.md#系统监控) · 近 1 小时至 7 天的内存和 CPU 趋势、平均值、采样峰值及时间 |
 | 发现下班时仍未上线的机器人 | 机器人状态 · 逐台订阅、Windows 提醒、可选飞书本人加急 |
 | 比较恢复前后的成功率 | 运行统计 · 原始执行与最终结果两种口径、失败排行、月历 |
-| 评估等待和执行超时上限 | 计划超时建议 · 查看草稿、打开本机工具核对样本、预览及撤回 |
+| 评估等待和执行超时上限 | 计划超时建议 · 核对样本、计算公式、AI 复核、手填、预览写入及按批次撤回 |
 
 ## 快速开始
 
@@ -61,7 +62,11 @@ Set-Location ..
 | 本地 Codex CLI 或 OpenAI 兼容 API | 分析错误与截图，复核超时建议 | [AI 分析](./GUIDE.md#ai-分析) |
 | [哨兵计划查看](./browser/yingdao-plan-read/) | 访问控制台计划及核对跨执行 ID 重试 | [计划超时建议](./GUIDE.md#计划超时建议) |
 
-仅提供影刀 OpenAPI 配置即可巡检。计划超时的完整历史与写回需要配套插件和相应控制台权限。Web 页显示已保存的草稿，点击「打开计划工具」进入按需启动的本机界面。
+正式版顶部显示配套插件连接状态和巡检实际读取来源。点击提示可查看在线版本、巡检读取授权和上次成功读取时间，也可以重新检测。
+
+在「巡检设置 → 影刀连接」选择插件实时连接、仅使用 API Key 或插件优先并用 Key 备用。检测按钮向已配对的插件查询当前运行版本。插件需要升级至 1.6.1 并重新加载，巡检读取还要单独开启「允许读取巡检历史」。仅使用 Key 时无法在线核对或写回计划。机器人查询、任务控制和重试仍需 Key。
+
+正式版所有操作都在同一个 Web 控制台完成。「巡检设置 → 本地缓存」可预览并清除页面、飞书资料和统计缓存。界面偏好、提醒、机器人开关、计划草稿和执行证据独立保存在本机。详见[本机存储](./GUIDE.md#本机存储与维护)。
 
 ## 工作原理
 
@@ -73,15 +78,15 @@ flowchart LR
   Scan <-->|按执行 ID 核对| API[影刀公有云]
   Scan --> Store[(本机记录与 SQLite)]
   Host <--> Store
-  Host --> Tools[本机计划工具]
-  Tools <-->|配套插件| Console[影刀控制台]
+  Host <-->|配套插件| Console[影刀控制台]
+  Scan <-->|启用后只读| Console
   Scan -.按配置.-> AI[AI 后端]
 ```
 
 | 路径 | 职责 |
 | --- | --- |
 | [`web/src/live.tsx`](./web/src/live.tsx) · [`web/src/main.tsx`](./web/src/main.tsx) | 正式版与纯演示的独立入口。共用视觉组件，分开构建 |
-| [`app/`](./app/) | 托盘、启动与重启、回环服务、PySide6 高级工具 |
+| [`app/`](./app/) | Windows 托盘、单实例、启动与重启、回环服务 |
 | [`src/rpa_monitor/`](./src/rpa_monitor/) | 影刀客户端、巡检规则、恢复核对、统计、AI 和定时队列 |
 | [`config/`](./config/) · [`tests/`](./tests/) · [`web/tests/`](./web/tests/) | 输出结构、Python 回归、浏览器交互测试 |
 | `data/` | 本机异常账本、历史、截图、SQLite 索引、预约和计划草稿。禁止提交 |
@@ -90,26 +95,28 @@ flowchart LR
 
 ## 升级和排障
 
-- **从桌面版升级**　保留原目录中的 `.env`、`data/` 和插件配对信息。先完成当前操作并保存设置。更新代码后按上面的步骤安装依赖、重建 Web，在原托盘点「重启程序」。无需迁移或清空历史。
+- **从桌面版升级**　保留原目录中的 `.env`、`data/` 和插件配对信息。先完成当前操作并保存设置。更新代码后按上面的步骤安装依赖、重建 Web，先退出旧版托盘，再双击新版启动器。无需清空历史。
 - **刷新后要求重新连接**　从托盘重新打开。首次连接的短码仅可用一次，60 秒后失效。关闭并重启服务会使原页面授权失效。
-- **打不开正式页面**　检查 `web/dist/live/index.html`，缺失时重新构建。直接双击 `web/dist/index.html` 只会打开演示。可从仓库根目录执行 `.\.venv\Scripts\python.exe app\qt_console.py --web` 查看启动错误。
-- **临时回退**　先从托盘退出，再运行 `.\.venv\Scripts\pythonw.exe app\qt_console.py --desktop`。回退期间 Web 定时队列不运行，提前核对待执行预约。恢复正式版时退出旧实例并双击启动器。
+- **打不开正式页面**　检查 `web/dist/live/index.html`，缺失时重新构建。直接双击 `web/dist/index.html` 只会打开演示。可从仓库根目录执行 `.\.venv\Scripts\python.exe app\web_console.py` 查看启动错误。
+- **刷新时仍显示上一次结果**　顶部蓝色进度条表示正在读取。失败时继续展示旧结果并提示原因。切换账号前应使用不同的本机数据目录。
 
 ## 开发与验证
 
 在仓库根目录执行。浏览器测试使用本机标准安装路径下的 Chrome 或 Edge，外部操作使用模拟响应。
 
 ```powershell
-$env:PYTHONPATH = (Resolve-Path .\src).Path
-$env:QT_QPA_PLATFORM = 'offscreen'
-.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
-Remove-Item Env:QT_QPA_PLATFORM
+.\.venv\Scripts\python.exe -B -I -S tests\run_isolated.py --check
+.\.venv\Scripts\python.exe -B -I -S tests\run_isolated.py
 Set-Location web
 npm.cmd run build
 npm.cmd test
 node tests/live.mjs
 node tests/local.mjs
+node tests/plans-live.mjs
+
 ```
+
+Python 测试只在隔离副本运行。启动器仅复制源码和必要的模拟文件，排除正式数据与本机凭据。请勿在正式工作目录直接运行测试发现。
 
 发布预览时，`gh-pages` 分支只放构建后的 `web/dist/index.html`。不要上传整个 `dist/`、正式页面、配对文件或测试截图。
 

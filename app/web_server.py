@@ -89,14 +89,21 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/ping":
                 value = {}
             elif self.path == "/api/feishu":
+                epoch = srv.service.views.epoch
                 with srv.cli_lock:
                     value = check_feishu(body.get("month"))
+                    srv.service.views.remember("feishu", {}, value, epoch)
             elif self.path == "/api/robots":
+                epoch = srv.service.views.epoch
                 value = srv.watch.snapshot(refresh=body.get("refresh") is True)
+                if body.get("poll") is not True:
+                    srv.service.views.remember("robots", {}, value, epoch)
             elif self.path == "/api/watch":
+                epoch = srv.service.views.epoch
                 if type(body.get("revision")) is not int:
                     return self.reply(400)
                 value = srv.watch.configure(body)
+                srv.service.views.remember("robots", {}, value, epoch)
                 srv.changed.set()
             elif self.path.startswith("/api/") and self.path[5:] in ROUTES:
                 try:

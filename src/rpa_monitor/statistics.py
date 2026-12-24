@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
+from threading import RLock
+import zlib
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 
 from .config import load_settings
+from . import storage
 from .rules import is_loop_task, task_name, normalize_job
 from .storage import anomaly_transaction, read_json, read_ndjson, write_json
 from .yingdao import status_cn
@@ -106,7 +110,7 @@ def _rpa_groups(jobs):
             for key, name in names.items()}
 
 
-def calculate(rows, chains, rules, start, end, rpa="", failure_history=None, *, loop_task_names=()):
+def calculate(rows, chains, rules, start, end, rpa="", failure_history=None, *, loop_task_names=(), samples=None):
     start = date.fromisoformat(start).isoformat(); end = date.fromisoformat(end).isoformat()
     if start > end: raise ValueError("开始日期不能晚于结束日期")
     rules = validate_rules(rules)
@@ -172,6 +176,14 @@ def calculate(rows, chains, rules, start, end, rpa="", failure_history=None, *, 
             sample_state = "异常" if root in facts else status_cn(jobs[root].get("status"))
         else: sample_state = state
         outcome = "success" if sample_state == "完成" else "failure" if sample_state == "异常" or (sample_state == "已停止" and rules["stopped_as_failure"]) else "other"
+        if samples is not None:
+            from .web_records import _display, _millis
+            begin, finish = _millis(latest.get("startTime")), _millis(latest.get("endTime"))
+            samples.append({"id": str(root), "name": name, "day": day, "state": sample_state, "final": state,
+                            "time": _millis(origin.get("triggerTime") or origin.get("startTime")),
+                            "robot": _display(latest.get("robotClientName") or origin.get("robotClientName"), 100),
+                            "duration": (finish - begin) // 1000 if begin and finish and finish >= begin else None,
+                            "outcome": outcome, "recovered": recovered, "historicalFailure": historical})
         items.append({"day": day, "name": name, "identity": identity, "outcome": outcome,
                       "historicalFailure": historical, "recovered": recovered})
     daily = defaultdict(list); names = defaultdict(list)
@@ -189,16 +201,67 @@ def calculate(rows, chains, rules, start, end, rpa="", failure_history=None, *, 
     return result
 
 
-def report(start, end, rpa=""):
+# Drill-down must use exactly the same identity grouping and retry chain as the chart.
+# Keep two compressed, projected reports for open tabs. Never persist raw job payloads.
+_reports = {}
+_reports_lock = RLock()
+
+
+def forget_samples():
+    with _reports_lock:
+        _reports.clear()
+
+
+def details(body):
+    key = body.get("detailId")
+    start, end = body.get("start"), body.get("end")
+    offset, outcome, task = body.get("offset", 0), body.get("outcome", ""), body.get("name", "")
+    if (not all(isinstance(x, str) for x in (key, start, end, task))
+            or type(offset) is not int or offset < 0 or outcome not in ("", "failure", "recovered", "success", "other")):
+        raise ValueError("统计明细查询参数无效")
+    with _reports_lock:
+        packed = _reports.get((storage.DATA_DIR, key))
+    if not packed:
+        raise ValueError("明细已过期，请刷新统计图表")
+    selected = []
+    for item in json.loads(zlib.decompress(packed)):
+        if not start <= item["day"] <= end or (task and item["name"] != task):
+            continue
+        if outcome == "recovered":
+            if not item["recovered"]:
+                continue
+        elif outcome and item["outcome"] != outcome:
+            continue
+        selected.append(item)
+    return {"total": len(selected), "rows": selected[offset:offset + 50]}
+
+
+def report(start, end, rpa="", *, with_samples=False):
     with anomaly_transaction():
         rows = read_json("run_records.json", []); chains = read_json("retry_chains.json", {}); rules = load_rules()
         facts = persist_history(rows, [*read_ndjson("anomalies.ndjson"), *read_ndjson("recycle_bin.ndjson")])
         status_sync = read_json("terminal_recheck.json", {}).get("summary", {})
     loop_task_names = sorted(load_settings()["loop_task_names"]) if rules["exclude_loops"] else []
-    result = calculate(rows, chains, rules, start, end, rpa, facts, loop_task_names=loop_task_names)
+    samples = [] if with_samples else None
+    result = calculate(rows, chains, rules, start, end, rpa, facts, loop_task_names=loop_task_names, samples=samples)
     result["statusSync"] = status_sync
     today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
-    result["today"] = {"date": today, **calculate(rows, chains, rules, today, today, rpa, facts, loop_task_names=loop_task_names)["summary"]}
+    if start <= today <= end:
+        current = result["daily"].get(today, _summary([]))
+    else:
+        current = calculate(rows, chains, rules, today, today, rpa, facts, loop_task_names=loop_task_names,
+                            samples=samples)["summary"]
+    result["today"] = {"date": today, **current}
+    if with_samples:
+        samples.sort(key=lambda r: r["time"] or 0, reverse=True)
+        key = secrets.token_urlsafe(18)
+        packed = zlib.compress(json.dumps(samples, ensure_ascii=False, separators=(",", ":")).encode(), 1)
+        with _reports_lock:
+            _reports[(storage.DATA_DIR, key)] = packed
+            while len(_reports) > 2:
+                del _reports[next(iter(_reports))]
+        # Web cache uses the local SQLite projection, not another full JSON history.
+        return {**result, "detailId": key}
     with anomaly_transaction():
         cache = read_json("statistics_cache.json", {})
         key = hashlib.sha256(json.dumps([STATISTICS_VERSION, start, end, rpa, result["rules"], loop_task_names], sort_keys=True).encode()).hexdigest()
@@ -212,10 +275,14 @@ def report(start, end, rpa=""):
 
 
 def clear_cache(expected=None):
-    with anomaly_transaction():
+    with anomaly_transaction(), _reports_lock:
         cache = read_json("statistics_cache.json", {})
-        version = hashlib.sha256(json.dumps(cache, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        if expected is None: return {"count": len(cache), "version": version}
+        active = [key for folder, key in _reports if folder == storage.DATA_DIR]
+        version = hashlib.sha256(json.dumps([cache, active], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        if expected is None: return {"count": len(cache) + len(active), "version": version}
         if expected != version: raise ValueError("统计缓存在确认期间发生变化，请重新预览")
-        write_json("statistics_cache.json", {})
-        return {"cleared": len(cache)}
+        if cache:
+            write_json("statistics_cache.json", {})
+        for key in active:
+            _reports.pop((storage.DATA_DIR, key), None)
+        return {"cleared": len(cache) + len(active)}

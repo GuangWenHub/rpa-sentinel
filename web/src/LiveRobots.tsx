@@ -12,6 +12,7 @@ import {
   Search,
   X,
 } from 'lucide-react'
+import { peek, remember } from './viewCache'
 import { postLocal } from './localClient'
 import './live-robots.css'
 
@@ -88,11 +89,14 @@ function merge(next: Settings, before: Settings, draft: Settings) {
 }
 // A remount waits for an outstanding save before reading the helper again.
 let ready = Promise.resolve()
-function serial(action: Request, settings: Settings) {
+function serial(action: Request | 'poll', settings: Settings) {
   const result = ready.then(() =>
     action === 'save'
       ? postLocal<Snapshot>('watch', settings)
-      : postLocal<Snapshot>('robots', action === 'refresh' ? { refresh: true } : {}),
+      : postLocal<Snapshot>(
+          'robots',
+          action === 'refresh' ? { refresh: true } : action === 'poll' ? { poll: true } : {},
+        ),
   )
   ready = result.then(
     () => undefined,
@@ -102,8 +106,18 @@ function serial(action: Request, settings: Settings) {
 }
 
 export default function LiveRobots() {
-  const [snapshot, setSnapshot] = useState<Snapshot>()
-  const [draft, set] = useState(blank)
+  const [snapshot, setSnapshot] = useState<Snapshot | undefined>(() => {
+    const last = peek<Snapshot>('robots', {})
+    if (last) {
+      try {
+        validate(last)
+        return last
+      } catch {
+        return undefined
+      }
+    }
+  })
+  const [draft, set] = useState(() => (snapshot ? payload(snapshot) : blank))
   const [pending, busy] = useState<Request>()
   const [failure, fail] = useState('')
   const [notice, note] = useState('')
@@ -112,8 +126,24 @@ export default function LiveRobots() {
   const dialog = useRef<HTMLDialogElement>(null)
   const base = snapshot ?? blank
   const dirty = !same(draft, base)
-  const stale = !!(failure || snapshot?.error || !snapshot?.updatedAt)
-  const active = !!snapshot?.enabled
+  const [pollError, setPollError] = useState('')
+  const daily = snapshot?.enabled && snapshot.robots.some((r) => r.watch)
+  const closing = snapshot?.enabled && snapshot.robots.some((r) => r.evening)
+  const updated = Date.parse((snapshot?.updatedAt || '').replace(' ', 'T') + '+08:00')
+  const expired = daily && (!Number.isFinite(updated) || Date.now() - updated > 90000)
+  const warning =
+    failure ||
+    pollError ||
+    snapshot?.error ||
+    (expired ? '日常监测超过 90 秒没有新数据，请刷新机器人或检查本机助手。' : '')
+  const stale = !!(warning || !snapshot?.updatedAt)
+  const frequency = daily
+    ? '独立监测 · 每 30 秒'
+    : closing
+      ? '仅下班时段 · 每 10 分钟'
+      : snapshot?.enabled
+        ? '未选择检测名单 · 仅显示快照'
+        : '监测已关闭 · 仅显示快照'
   const rows = snapshot?.robots ?? []
   const matches = rows
     .map((r, i) => ({ r, i }))
@@ -122,7 +152,8 @@ export default function LiveRobots() {
   const offline = rows.filter((r) => r.online === false).length
   const evening = rows.filter((_, i) => draft.robots[i].evening)
   const urgent = draft.enabled && draft.urgent && evening.length > 0
-  const saveBlocked = !dirty || !!pending || !snapshot || !!failure || (draft.enabled && !!snapshot.error)
+  const saveBlocked =
+    !dirty || !!pending || !snapshot || !!failure || !!pollError || (draft.enabled && !!snapshot.error)
   const duplicate = new Set<string>()
   const seen = new Set<string>()
   for (const r of rows) {
@@ -139,18 +170,17 @@ export default function LiveRobots() {
     try {
       const next = await serial(action, draft)
       validate(next)
+      setPollError('')
       const confirmed = saving && same(next, draft) && next.revision === draft.revision + 1
+      remember('robots', {}, next)
       setSnapshot(next)
       set(!dirty || confirmed ? payload(next) : merge(payload(next), base, draft))
       fail(saving && !confirmed ? '保存结果与确认内容不一致。请先刷新记录，核对后再操作。' : '')
       if (confirmed) note('已核对本机监测设置')
       else if (!saving && dirty) note('已刷新，保留仍在名单中的未保存选择')
     } catch {
-      fail(
-        saving
-          ? '保存结果待核实，其他窗口可能已修改设置。请先刷新记录并重新确认。'
-          : '本机助手数据不可用。请重试，若仍失败请重新双击「启动新版巡检控制台.vbs」。',
-      )
+      if (saving) fail('保存结果待核实，其他窗口可能已修改设置。请先刷新记录并重新确认。')
+      else setPollError('本机助手数据不可用。稍后会自动重试。')
     } finally {
       busy(undefined)
       lock.current = false
@@ -159,20 +189,47 @@ export default function LiveRobots() {
   useEffect(() => {
     void request('read')
   }, [])
+  // Local-only reads. An edit during the request belongs to the same robot ID,
+  // and an open confirmation must never change underneath the operator.
+  useEffect(() => {
+    let closed = false,
+      reading = false
+    const poll = async () => {
+      if (document.hidden || reading || lock.current || dialog.current?.open || failure) return
+      reading = true
+      try {
+        const next = await serial('poll', blank)
+        if (closed || lock.current || dialog.current?.open) return
+        validate(next)
+        if (snapshot && snapshot.revision !== next.revision && dirty) {
+          fail('其他窗口已修改监测设置，请先刷新记录并核对未保存选择。')
+          return
+        }
+        setPollError('')
+        remember('robots', {}, next)
+        set((current) => merge(payload(next), base, current))
+        setSnapshot(next)
+      } catch {
+        if (!closed && !lock.current) setPollError('读取本机监测快照失败，请检查助手连接。')
+      } finally {
+        reading = false
+      }
+    }
+    const timer = window.setInterval(poll, 10000)
+    document.addEventListener('visibilitychange', poll)
+    return () => {
+      closed = true
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', poll)
+    }
+  }, [snapshot, dirty, failure, pending])
   return (
     <div className="page lr-page">
       <div className="heading">
         <div>
           <h1>机器人状态</h1>
           <p>
-            本机助手 ·{' '}
-            {failure || snapshot?.error
-              ? '监测状态待核实'
-              : snapshot
-                ? active
-                  ? '正在监测'
-                  : '监测已关闭'
-                : '等待读取'}
+            本机助手 · {snapshot ? frequency : '等待读取'}
             {snapshot?.updatedAt && ' · 上次更新 ' + snapshot.updatedAt}
           </p>
         </div>
@@ -221,10 +278,10 @@ export default function LiveRobots() {
           </button>
         </div>
       </div>
-      {(failure || snapshot?.error) && (
+      {warning && (
         <div className="lr-warning" role="alert">
           <CircleAlert size={17} />
-          <span>{failure || snapshot?.error} 当前连接状态待核实，未将读取失败计为掉线。</span>
+          <span>{warning} 当前连接状态待核实，未将读取失败计为掉线。</span>
         </div>
       )}
       <section className="card lr-config" aria-label="本机监测设置">
@@ -252,7 +309,7 @@ export default function LiveRobots() {
         </div>
         <div className="lr-info">
           <Info size={15} />
-          <span>关闭网页不会停止监测。要停止，请关闭监测并保存。双击「启动新版巡检控制台.vbs」可返回。</span>
+          <span>页面每 10 秒读取本机快照。日常监测独立于巡检，暂停巡检或关闭网页不影响监测。</span>
           <strong role="status">{pending ? '正在处理…' : notice || (dirty ? '有未保存修改' : '')}</strong>
         </div>
       </section>
@@ -264,11 +321,11 @@ export default function LiveRobots() {
               <>
                 <span className="badge green">
                   <i />
-                  在线 {online}
+                  {daily ? '在线' : '上次在线'} {online}
                 </span>
                 <span className="badge red">
                   <i />
-                  离线 {offline}
+                  {daily ? '离线' : '上次离线'} {offline}
                 </span>
               </>
             )}
@@ -313,10 +370,24 @@ export default function LiveRobots() {
                 <div className="lr-state">
                   <span className={'badge ' + (state === '待核实' ? 'gray' : r.online ? 'green' : 'red')}>
                     <i />
-                    {state}
+                    {!daily && state !== '待核实' ? '上次' + state : state}
                   </span>
                   {!stale && r.status === 'idle' && <small>空闲</small>}
-                  {!stale && r.status === 'missing' && <small>本次名单未返回</small>}
+                  {!stale && r.status === 'running' && <small>运行中</small>}
+                  {!stale && r.online === null && (
+                    <small>{r.status === 'missing' ? '本次名单未返回' : '平台状态未识别'}</small>
+                  )}
+                  {stale && (
+                    <small>
+                      {expired && !snapshot?.error && !failure && !pollError
+                        ? '快照已过期'
+                        : failure
+                          ? '设置需核对'
+                          : warning
+                            ? '读取失败'
+                            : '尚无快照'}
+                    </small>
+                  )}
                 </div>
                 {flags.map(([key, text, hint]) => {
                   const latent = !value.watch && (key === 'up' || key === 'down')

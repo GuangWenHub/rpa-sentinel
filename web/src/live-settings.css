@@ -76,7 +76,7 @@
   background: var(--soft);
 }
 .ls-summary {
-  width: min(520px, 94vw);
+  width: min(880px, 94vw);
   overflow-wrap: anywhere;
 }
 .ls-facts {
@@ -117,5 +117,36 @@
 @media (max-width: 1020px) {
   .ls-root > .heading {
     position: static;
+  }
+}
+
+.ls-paging {
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-block: 10px;
+}
+.ls-paging select {
+  min-height: 32px;
+}
+.ls-paging small {
+  margin-right: auto;
+}
+.ls-summary .st-body span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ls-summary .st-body > div {
+  grid-template-columns: 135px minmax(130px, 1fr) 90px 90px 45px;
+}
+@media (max-width: 640px) {
+  .ls-summary .st-body > div {
+    grid-template-columns: 1fr 1fr 1fr;
+  }
+  .ls-summary .st-task {
+    grid-column: span 2;
+  }
+  .ls-facts div {
+    padding: 6px;
   }
 }

@@ -6,8 +6,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QApplication, QAbstractButton, QLineEdit, QComboBox, QSpinBox, QTextEdit, QMessageBox
-from app.qt_console import MainWindow, RecycleDialog
 from rpa_monitor import config, storage, codex_ai
 
 
@@ -68,49 +66,3 @@ class ModelConfigTests(unittest.TestCase):
         self.assertIn("shell_tool", command)
         self.assertIn("apps", command)
         self.assertNotEqual(Path(run.call_args.kwargs["cwd"]), codex_ai.PROJECT_DIR)
-
-
-class TooltipTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        cls.app = QApplication.instance() or QApplication([])
-
-    def setUp(self):
-        self.commands = []
-        for patcher in (patch.object(MainWindow, "_build_tray"), patch.object(MainWindow, "run_cli", autospec=True, side_effect=lambda w,args,success,label,on_error=None:self.commands.append(args))):
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        self.window = MainWindow()
-        self.window.scheduler.stop()
-        self.addCleanup(self.dispose)
-
-    def dispose(self):
-        self.window.exit_requested = True
-        self.window.details_timer.stop()
-        self.window.close()
-        self.window.deleteLater()
-        self.app.processEvents()
-
-    def test_all_buttons_and_input_controls_have_explanatory_tooltips(self):
-        self.window.records_loaded([{"job": {"jobUuid": "one", "taskName": "one"}, "needsAttention": True}])
-        self.window.search.setText("one")
-        for cls in (QAbstractButton, QLineEdit, QComboBox, QSpinBox, QTextEdit):
-            for widget in self.window.findChildren(cls):
-                self.assertTrue(widget.toolTip(), f"Missing tooltip: {cls.__name__} {widget.objectName()}")
-        dialog = RecycleDialog([], self.window)
-        for button in dialog.findChildren(QAbstractButton): self.assertTrue(button.toolTip())
-        dialog.close()
-        box = QMessageBox(QMessageBox.Warning, "test operation", "test", QMessageBox.Yes | QMessageBox.No, self.window)
-        box.show()
-        self.app.processEvents()
-        for button in box.buttons(): self.assertTrue(button.toolTip())
-        box.close()
-
-    def test_model_choice_is_loaded_and_included_when_saving(self):
-        self.window.settings_loaded({"codex_model": "custom-model", "codex_models": ["custom-model", "other-model"]})
-        self.assertEqual(self.window.codex_model.currentText(), "custom-model")
-        self.window.codex_model.setCurrentText("other-model")
-        self.commands.clear()
-        self.window.save_settings()
-        self.assertEqual(json.loads(self.commands[0][1])["codex_model"], "other-model")

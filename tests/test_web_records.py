@@ -5,9 +5,9 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from rpa_monitor import storage, web_records
+from rpa_monitor import storage, web_records, monitor, terminal_sync, execution_history, recovery
 from rpa_monitor.web_records import WebRecords, find_current, row_revision
 
 
@@ -122,6 +122,19 @@ class WebRecordsTests(unittest.TestCase):
             web_records.cache_failure_detail("example", self.sample(remark="不同错误"))
         self.assertEqual(self.records()["rows"][0]["summary"], "已有错误")
 
+    def test_cached_evidence_survives_same_id_retry_without_spreading(self):
+        first = self.sample()
+        self.put([first], [{"job": first, "needsAttention": True}])
+        self.assertTrue(web_records.cache_failure_detail("example", self.sample(remark="日期校验异常")))
+        result = self.api.handle("timeline", {"id": "example"})
+        self.assertEqual([e.get("summary") for e in result["events"]], ["日期校验异常"])
+        later = monitor._merge([first], [self.sample(minutes=65)])[0]
+        self.put([later], [{"job": first, "needsAttention": True}])
+        events = self.api.handle("timeline", {"id": "example"})["events"]
+        self.assertEqual([e.get("summary") for e in events], ["日期校验异常", None])
+        self.assertEqual(self.records()["rows"][0]["failureCount"], 2)
+        self.assertEqual(self.records()["rows"][0]["summary"], "")
+
     def test_mark_restore_and_stale_write_protection(self):
         job = self.sample()
         self.put([job], [{"job": job, "needsAttention": True}])
@@ -149,6 +162,38 @@ class WebRecordsTests(unittest.TestCase):
         self.assertEqual(self.records("recycle")["total"], 0)
         self.assertEqual(self.records()["rows"][0]["mark"], "待处理")
         self.assertEqual(self.records("runs")["rows"][0]["state"], "异常")
+
+    def test_batch_selected_only_single_write_and_round_trip(self):
+        jobs = [self.sample(str(i)) for i in range(3)]
+        self.put(jobs, [{"job": j, "needsAttention": True} for j in jobs])
+        rows = self.records()["rows"]
+        chosen = [rows[2], rows[0]]
+        def commit(items, mark):
+            return self.api.handle("batch-mark", {"items": items, "mark": mark, "confirmed": True})["items"]
+        with patch.object(storage, "write_ndjson", wraps=storage.write_ndjson) as save:
+            result = commit(chosen, "无需处理")
+            self.assertEqual(save.call_count, 1)
+        self.assertEqual([x["id"] for x in result], ["2", "0"])
+        self.assertEqual([x["mark"] for x in self.records()["rows"]], ["无需处理", "待处理", "无需处理"])
+        moved = commit(result, "回收站")
+        self.assertEqual(self.records()["total"], 1)
+        self.assertEqual(self.records("recycle")["total"], 2)
+        restored = commit(moved, "恢复")
+        self.assertEqual([r["mark"] for r in restored], ["无需处理"] * 2)
+        self.assertEqual(len(commit(restored, "待处理")), 2)
+        self.assertEqual(self.records(mark="待处理")["total"], 3)
+
+    def test_batch_invalid_duplicate_or_stale_never_partially_marks(self):
+        jobs = [self.sample(str(i)) for i in range(2)]
+        self.put(jobs, [{"job": j, "needsAttention": True} for j in jobs])
+        a, b = self.records()["rows"]
+        with patch.object(storage, "write_ndjson") as save:
+            for values, confirmed in (([a], False), ([], True), ([a, a], True), ([a, {}], True),
+                                      ([a, {**b, "revision": "stale"}], True), ([a] * 51, True)):
+                with self.assertRaises(ValueError):
+                    self.api.handle("batch-mark", {"items": values, "mark": "已解决", "confirmed": confirmed})
+            save.assert_not_called()
+        self.assertEqual(self.records(mark="待处理")["total"], 2)
 
     def test_concurrent_mark_has_one_winner(self):
         self.put([], [{"job": self.sample(), "needsAttention": True}])
@@ -221,6 +266,173 @@ class WebRecordsTests(unittest.TestCase):
             self.records("runs")
         self.put([self.sample("third")])
         self.assertEqual(self.records("runs")["rows"][0]["id"], "third")
+
+    def test_manual_sync_same_id_dedup_recovery_and_reopen(self):
+        first = self.sample(remark="第一次定位失败", robotUuid="app")
+        second = self.sample(minutes=60, remark="第二次等待超时 令牌：private",
+                             robotClientName="bot2", robotUuid="app")
+        third = self.sample(minutes=80, message="第三次导出失败", robotUuid="app")
+        self.put([first], [{"job": first, "needsAttention": True}])
+        client = Mock()
+        client.query_job.side_effect = [second, {**second, "updateTime": "2026-10-13 12:00:00"},
+                                        third, self.sample(state="finish", minutes=90)]
+        with patch.object(monitor, "_board_terminal_sync", return_value={}):
+            for expected in (2, 2, 3, 3):
+                monitor._sync_with_client(client, {}, None)
+                result = WebRecords().handle("timeline", {"id": "example"})
+                self.assertEqual(len(result["events"]), expected)
+        self.assertEqual([e["summary"] for e in result["events"]],
+                         ["第一次定位失败", "第二次等待超时 …", "第三次导出失败"])
+        self.assertEqual(result["events"][1]["robot"], "bot2")
+        self.assertNotIn("private", str(result))
+        self.assertEqual(result["recovery"]["id"], "example")
+        item = self.records()["rows"][0]
+        self.assertEqual((item["summary"], item["failureCount"], item["mark"]), ("第三次导出失败", 3, "已解决"))
+        self.assertEqual(self.records("runs")["rows"][0]["currentState"], "完成")
+        self.assertEqual(self.records(q="第一次定位失败")["total"], 1)
+        self.assertEqual(self.records(q="第二次等待超时")["total"], 1)
+        self.assertEqual(self.api.handle("overview", {})["rows"][0]["failureTime"],
+                         int((self.day + timedelta(minutes=50)).timestamp()) * 1000)
+        self.assertEqual(storage.read_ndjson("anomalies.ndjson")[0]["job"], first)
+        self.assertEqual(len(execution_history.read_history()), 1)
+        self.assertNotIn("导出失败", str(execution_history.read_history()))
+        client.retry_job.assert_not_called()
+
+    def test_terminal_and_list_detail_do_not_inherit_first_summary_or_duplicate(self):
+        first = self.sample(remark="原始报错")
+        second = self.sample(minutes=61)
+        merged = monitor._merge([first], [second])[0]
+        detail = monitor._merge_detail(merged, {**second, "remark": "补充明细"})
+        same = terminal_sync.merge_current(detail, {**second, "endTime": second["endTime"] + ".500"}, "now")
+        last = terminal_sync.merge_current(same, self.sample(minutes=85), "now")
+        self.put([last], [{"job": first, "needsAttention": True}])
+        events = self.api.handle("timeline", {"id": "example"})["events"]
+        self.assertEqual([e.get("summary") for e in events], ["原始报错", "补充明细", None])
+        self.assertEqual(self.records()["rows"][0]["failureCount"], 3)
+        self.assertNotIn("原始报错", self.records()["rows"][0]["summary"])
+
+    def test_alternate_messages_survive_same_end_without_inflating_count(self):
+        first = self.sample(remark="来自列表的异常")
+        detail = self.sample(remark="详情中的错误")
+        last = monitor._merge([first], [detail, first, detail, detail])[0]
+        self.put([last], [{"job": first, "needsAttention": True}])
+        events = self.api.handle("timeline", {"id": "example"})["events"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["summary"], "详情中的错误")
+        self.assertEqual(events[0]["otherSummaries"], ["来自列表的异常"])
+        self.assertEqual(self.records(q="来自列表")["total"], 1)
+
+    def test_late_timestamp_completes_undated_retry_instead_of_counting_again(self):
+        first = self.sample(remark="甲")
+        active = self.sample(state="running", endTime=None)
+        partial = self.sample(remark="乙", startTime=None, endTime=None)
+        second = self.sample(minutes=72, remark="乙")
+        result = monitor._merge([first], [active, partial, partial, second, second])[0]
+        self.assertEqual([e["summary"] for e in result["failureEvents"]], ["甲", "乙"])
+        self.assertTrue(result["failureEvents"][1]["end"])
+        self.put([result], [{"job": first, "needsAttention": True}])
+        self.assertEqual(self.records()["rows"][0]["failureCount"], 2)
+
+    def test_distinct_nonoverlapping_attempts_ending_in_same_second(self):
+        first = self.sample(remark="甲", endTime="2026-12-18 10:05:00.100", startTime="2026-12-18 10:00:00")
+        second = self.sample(remark="乙", endTime="2026-12-18 10:05:00.900", startTime="2026-12-18 10:05:00.400")
+        result = monitor._merge([first], [self.sample(state="running"), second, second])[0]
+        self.put([result], [{"job": first, "needsAttention": True}])
+        self.assertEqual(self.records()["rows"][0]["failureCount"], 2)
+
+    def test_undated_failure_requires_intervening_active_run(self):
+        old = {"jobUuid": "x", "status": "error", "remark": "甲"}
+        new = {**old, "remark": "乙"}
+        result = monitor._merge([old], [old, {**old, "status": "running"}, new, new])[0]
+        self.put([result], [{"job": old, "needsAttention": True}])
+        events = self.api.handle("timeline", {"id": "x"})["events"]
+        self.assertEqual([item["summary"] for item in events], ["甲", "乙"])
+
+    def test_cross_id_graph_disjoint_named_jobs_and_accepted_only(self):
+        jobs = [self.sample(name, minutes=50+i, remark=name+"失败") for i, name in enumerate(("a", "b", "c", "d"))]
+        self.put(jobs, [{"job": j, "needsAttention": True} for j in jobs])
+        self.assertEqual(self.records()["total"], 4)
+        storage.write_json("retry_chains.json", {"a": {"history": [
+            {"job_uuid": "a", "new_job_uuid": "b"}, {"job_uuid": "b", "new_job_uuid": "c"},
+            {"job_uuid": "c", "new_job_uuid": ""}]}})
+        with patch.object(web_records, "iter_executions", side_effect=AssertionError("unneeded full scan")):
+            for name in "abc":
+                self.assertEqual([e["id"] for e in self.api.handle("timeline", {"id": name})["events"]], list("abc"))
+            self.assertEqual(self.records(id="c")["rows"][0]["failureCount"], 3)
+            self.assertEqual(self.records(id="d")["rows"][0]["failureCount"], 1)
+            self.assertEqual(self.api.handle("timeline", {"id": "missing"})["events"], [])
+            self.assertEqual(self.api.handle("timeline", {"id": "a"})["recovery"], None)
+        storage.write_json("retry_chains.json", {
+            "a": {"history": [{"job_uuid": "a", "new_job_uuid": "b"}]},
+            "d": {"history": [{"job_uuid": "d", "new_job_uuid": "b"}]}})
+        self.assertEqual(self.records(id="b")["rows"][0]["failureCount"], 1)
+
+    def test_console_failed_child_not_in_cache_is_kept_after_success(self):
+        row = {"job": self.sample("root", robotUuid="app"), "needsAttention": True}
+        lookup, client = Mock(), Mock()
+        lookup.verified_children = {"root": {"early": None}}
+        lookup.find.return_value = ({"root": {"jobUuid": "later"}}, "checked")
+        client.query_job.return_value = self.sample("later", minutes=80, robotUuid="app",
+                                                    remark="再次报错 https://example.invalid/signed")
+        for _ in range(2):
+            recovery.reconcile_console_retries([row], {}, lookup, client)
+        self.assertNotIn("resolved", row)
+        self.assertNotIn("signed", str(row))
+        client.query_job.return_value = self.sample("later", "finish", minutes=90, robotUuid="app")
+        recovery.reconcile_console_retries([row], {}, lookup, client)
+        self.put([self.sample("early", minutes=66, robotUuid="app")], [row])
+        result = self.api.handle("timeline", {"id": "root"})
+        self.assertEqual([e["id"] for e in result["events"]], ["root", "early", "later"])
+        self.assertEqual(result["recovery"]["id"], "later")
+        self.assertEqual(self.records("runs")["total"], 1)
+
+    def test_legacy_endpoints_recycle_and_manual_resolution(self):
+        first = self.sample(remark="首次")
+        last = self.sample(minutes=87, remark="最新")
+        self.put([last], [{"job": first, "needsAttention": True, "resolved": True,
+                            "latestExecution": {"jobUuid": "example", "status": "error", "endTime": last["endTime"]}}])
+        item = self.records()["rows"][0]
+        for mark in ("回收站", "恢复"):
+            item = self.api.handle("mark", {**item, "mark": mark})
+            result = self.api.handle("timeline", {"id": "example"})
+            self.assertEqual([e.get("summary") for e in result["events"]], ["首次", "最新"])
+            self.assertIsNone(result["recovery"])
+        self.assertEqual(item["mark"], "已解决")
+
+    def test_screenshots_follow_the_attempt_and_never_expose_paths(self):
+        folder = self.root / "screenshots"
+        folder.mkdir()
+        first = self.sample(remark="首次", screenshotPath=str(folder / "example.png"))
+        raw = b"\x89PNG\r\n\x1a\n"
+        (folder / "example.png").write_bytes(raw+b"one")
+        def store_image(url, key):
+            target = folder / (key + ".png")
+            target.write_bytes(raw+b"two")
+            return str(target)
+        client = Mock()
+        client.download_screenshot.side_effect = store_image
+        second = self.sample(minutes=70, remark="再次", screenshotUrl="https://example.invalid/private")
+        saved = monitor._merge_detail(first, second)
+        for _ in range(2):
+            monitor._capture_retries(client, [saved], [second], {"example"})
+        self.assertEqual(client.download_screenshot.call_count, 1)
+        self.put([saved], [{"job": first, "needsAttention": True}])
+        rows = self.api.handle("timeline", {"id": "example"})["events"]
+        self.assertEqual(rows[0]["picture"], "original")
+        self.assertNotIn(str(folder), str(rows))
+        self.assertNotIn("private", str(rows))
+        def get(picture):
+            return self.api.handle("screenshot", {"id": "example", "picture": picture})["image"]
+        self.assertTrue(get("").endswith(base64.b64encode(raw + b"one").decode()))
+        self.assertTrue(get(rows[1]["picture"]).endswith(base64.b64encode(raw + b"two").decode()))
+        for invalid in ("../bad", "d"*24):
+            with self.assertRaises(ValueError):
+                get(invalid)
+        item = self.records()["rows"][0]
+        self.api.handle("mark", {**item, "mark": "回收站"})
+        with self.assertRaises(ValueError):
+            get(rows[1]["picture"])
+        self.assertNotIn("picture", str(self.api.handle("timeline", {"id": "example"})))
 
     def test_reject_invalid_filters_and_unknown_actions(self):
         self.put([])

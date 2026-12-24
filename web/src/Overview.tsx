@@ -32,8 +32,6 @@ import {
   demoTime,
   demoDate,
   pad,
-  read,
-  remember,
   clock,
   day,
 } from './data'
@@ -195,18 +193,18 @@ const kind = (b: Bucket) => (b.future ? 'future' : !b.observed ? 'empty' : b.row
 const status = (b: Bucket) =>
   b.future ? '未到时间' : !b.observed ? '无记录' : b.rows.length ? b.rows.length + ' 次异常' : '无异常'
 
-function FailureTrend({ runs, go, now }: Pick<Props, 'runs' | 'go'> & { now: number }) {
+function FailureTrend({ runs, go, now, trend }: Pick<Props, 'runs' | 'go' | 'trend'> & { now: number }) {
   const todaySlot = halfHour(now)
   const series = useMemo(() => slotData(runs, now), [runs, now])
   const days = series
   const [selected, choose] = useState(() => {
-    const stored = read<number[]>('trendDays', allDays)
+    const stored = trend.days
     const valid = allDays.filter((i) => Array.isArray(stored) && stored.includes(i))
     return valid.length ? valid : allDays
   })
   const update = (ids: number[]) => {
     choose(ids)
-    remember('trendDays', ids)
+    trend.choose(ids)
   }
   const [hint, setHint] = useState<{
     date: number
@@ -532,6 +530,7 @@ function FailureTrend({ runs, go, now }: Pick<Props, 'runs' | 'go'> & { now: num
 
 type Props = {
   live?: { now: number; last: string }
+  trend: { days: number[]; choose: (ids: number[]) => void }
   scope: Scope
   setScope: (v: Scope) => void
   runs: Run[]
@@ -558,6 +557,7 @@ type Props = {
 }
 export function Overview({
   live,
+  trend,
   runs,
   errors,
   mark,
@@ -690,7 +690,7 @@ export function Overview({
         ))}
       </div>
       <div className="charts">
-        <FailureTrend runs={runs} go={go} now={now} />
+        <FailureTrend trend={trend} runs={runs} go={go} now={now} />
         <section className="card breakdown">
           <div className="splitline">
             <h2>异常处理进度</h2>
