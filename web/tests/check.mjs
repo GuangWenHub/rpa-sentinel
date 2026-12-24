@@ -1090,6 +1090,10 @@ print('ok')`
       verify(await run('YD-65096', '.row-schedule').isDisabled(), 'queued run cannot be scheduled')
       await page.setViewportSize({ width: 1154, height: 724 })
       await schedule(failed)
+      verify(
+        (await text('.schedule-kinds button:nth-child(2)[aria-pressed=true]')) === '空闲后重试',
+        'idle retry is selected in the middle of scheduled actions',
+      )
       await btn('定时重试').click()
       await assertLinked('retry')
       await field('延迟分钟').fill('15')
@@ -1145,8 +1149,10 @@ print('ok')`
       await nav(3)
       await click('.schedule-open')
       await btn('快进至触发').click()
+      // The clock update schedules a second render after the due-time checks.
+      await row('retry', 'waiting').waitFor({ state: 'detached' })
       verify(
-        (await loc('.schedule-items').innerText()).includes('连接不可用或机器人离线，未补发'),
+        (await row('retry', 'skipped').filter({ hasText: '连接不可用或机器人离线，未补发' }).count()) === 1,
         'missed scheduled retry is skipped offline',
       )
       await closePopup()
