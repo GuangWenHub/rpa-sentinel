@@ -88,6 +88,7 @@ export function Dialog({
       className={'popup live-dialog' + (wide ? ' live-wide' : '')}
       onCancel={(e) => {
         e.preventDefault()
+        e.stopPropagation()
         close()
       }}
       onClick={(e) => {
@@ -178,13 +179,17 @@ function Detail({
   const [image, picture] = useState(''),
     [zoom, expand] = useState(false),
     [issue, fail] = useState('')
+  const [attempt, retry] = useState(0)
   useEffect(() => {
-    if (row.hasScreenshot)
-      api<{ image: string }>('screenshot', { id: row.id }).then(
-        (v) => picture(v.image),
-        (e) => fail(e.message),
-      )
-  }, [row])
+    if (!row.hasScreenshot) return
+    let active = true
+    fail('')
+    api<{ image: string }>('screenshot', { id: row.id }).then(
+      (v) => { if (active) picture(v.image) },
+      () => { if (active) fail('截图读取失败') },
+    )
+    return () => { active = false }
+  }, [row.id, row.hasScreenshot, attempt])
   return (
     <Dialog title="执行详情" close={close} wide>
       <div className="dialogtext live-detail">
@@ -213,10 +218,14 @@ function Detail({
             <h3>异常截图</h3>
             {image ? (
               <button title="点击查看原图" onClick={() => expand(true)}>
-                <img src={image} alt="当前执行异常截图" />
+                <img src={image} alt="当前执行异常截图" onError={() => {
+                    fail('截图读取失败')
+                    picture('')
+                  }} />
               </button>
             ) : (
-              <small>{issue || '读取中…'}</small>
+              issue ? <button className="link" onClick={() => retry(attempt + 1)}>{issue}，重新加载</button>
+                      : <small role="status">正在读取截图…</small>
             )}
           </>
         )}
@@ -816,6 +825,7 @@ export function RecordList({
       )}
       {detail && (
         <Detail
+          key={detail.id}
           row={detail}
           close={() => show(undefined)}
           notify={notify}
