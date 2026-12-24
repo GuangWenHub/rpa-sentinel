@@ -71,11 +71,11 @@ function CreateSchedule({
       : row.state === '异常'
         ? retryBlocked
           ? ['again']
-          : ['idle', 'retry', 'again']
+          : ['retry', 'idle', 'again']
         : row.state === '已停止' || row.state === '完成'
           ? ['again']
           : []
-  const [kind, choose] = useState<ScheduleKind>(allowed[0] ?? 'again')
+  const [kind, choose] = useState<ScheduleKind>(allowed.includes('idle') ? 'idle' : (allowed[0] ?? 'again'))
   const [input, setInput] = useState<ScheduleTime>({ delay: '10' })
   const issue = kind === 'idle' ? '' : scheduleTime(input, now).issue
   const reason =

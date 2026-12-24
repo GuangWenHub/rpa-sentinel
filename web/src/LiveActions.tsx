@@ -41,7 +41,7 @@ const phases = {
   unknown: '待核实',
 }
 type Kind = keyof typeof ops
-export type LiveAction = 'retry' | 'again' | 'stop' | 'schedule' | 'schedules' | 'analyze'
+export type LiveAction = 'retry' | 'timedRetry' | 'again' | 'stop' | 'schedule' | 'schedules' | 'analyze'
 type Item = {
   ticket: string
   uid: string
@@ -72,6 +72,24 @@ type Props = {
     revision: string
     summary: string
   }
+}
+
+type Mode = 'now' | 'idle' | 'timed'
+
+function RetryMode({ mode, choose }: { mode: Mode; choose: (mode: Mode) => void }) {
+  return (
+    <div className="schedule-kinds" role="group" aria-label="重试时机">
+      <button title="确认后立即重试" aria-pressed={mode === 'now'} onClick={() => choose('now')}>
+        立即重试
+      </button>
+      <button title={ops.idle.description} aria-pressed={mode === 'idle'} onClick={() => choose('idle')}>
+        空闲后重试
+      </button>
+      <button title="按延迟分钟或指定时刻重试" aria-pressed={mode === 'timed'} onClick={() => choose('timed')}>
+        定时重试
+      </button>
+    </div>
+  )
 }
 
 function History({
@@ -197,7 +215,9 @@ export function LiveActions({ api, action, row, refresh, notify, close }: Props)
   const [problem, report] = useState('')
   const [result, show] = useState<Result>()
   const [input, setInput] = useState<ScheduleTime>({ delay: '10' })
-  const scheduling = action === 'schedule'
+  const retrying = action === 'retry' || action === 'timedRetry'
+  const [mode, setMode] = useState<Mode>(action === 'timedRetry' ? 'idle' : 'now')
+  const scheduling = action === 'schedule' || (retrying && mode !== 'now')
   const analysis = action === 'analyze'
   const history = action === 'schedules'
   const current = row?.currentState || row?.state
@@ -205,19 +225,27 @@ export function LiveActions({ api, action, row, refresh, notify, close }: Props)
     current === '运行中'
       ? ['stop']
       : current === '异常' && row?.mark === '待处理' && row.hasIssue !== false && !row.recovered
-        ? ['idle', 'retry', 'again']
+        ? ['retry', 'idle', 'again']
         : ['again']
-  const [chosen, choose] = useState<Kind>(kinds[0])
-  const kind = scheduling || analysis || history ? chosen : action
+  const [chosen, choose] = useState<Kind>(kinds.includes('idle') ? 'idle' : kinds[0])
+  const kind: Kind = retrying
+    ? mode === 'idle'
+      ? 'idle'
+      : 'retry'
+    : action === 'schedule' || analysis || history
+      ? chosen
+      : action
   const timed = scheduling && kind !== 'idle'
   const issue = timed ? scheduleTime(input, now).issue : ''
   const title = history
     ? '定时管理'
     : analysis
       ? 'AI 分析'
-      : scheduling
-        ? '定时与条件操作'
-        : ops[kind].immediate
+      : retrying
+        ? '异常重试'
+        : scheduling
+          ? '定时与条件操作'
+          : ops[kind].immediate
   const label = analysis
     ? '确认分析'
     : scheduling
@@ -311,7 +339,16 @@ export function LiveActions({ api, action, row, refresh, notify, close }: Props)
                   </p>
                 ) : (
                   <>
-                    {scheduling && (
+                    {retrying && (
+                      <RetryMode
+                        mode={mode}
+                        choose={(value) => {
+                          report('')
+                          setMode(value)
+                        }}
+                      />
+                    )}
+                    {action === 'schedule' && (
                       <div className="schedule-kinds" role="group" aria-label="选择操作">
                         {kinds.map((k) => {
                           const op = ops[k]
@@ -333,9 +370,11 @@ export function LiveActions({ api, action, row, refresh, notify, close }: Props)
                     <p>
                       {analysis
                         ? '使用已配置的模型分析本条错误和可用截图。仅保存分析结果，不执行重试。'
-                        : timed && kind === 'stop'
-                          ? '到点重新核对，仅在当前执行仍运行时请求停止。'
-                          : ops[kind].description}
+                        : timed && kind === 'retry'
+                          ? '预约重试原异常一次。到点核对执行状态，不等待机器人空闲。'
+                          : timed && kind === 'stop'
+                            ? '到点重新核对，仅在当前执行仍运行时请求停止。'
+                            : ops[kind].description}
                     </p>
                     {timed && (
                       <>
