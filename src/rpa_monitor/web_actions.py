@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS actions (
     name TEXT NOT NULL, machine TEXT NOT NULL, version TEXT NOT NULL, epoch TEXT NOT NULL,
     created INTEGER NOT NULL, due INTEGER NOT NULL, wake INTEGER NOT NULL, note TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS retry_targets (
+    ticket TEXT PRIMARY KEY, app TEXT NOT NULL, client TEXT NOT NULL, attempt TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS upcoming ON actions(state, wake);
 CREATE INDEX IF NOT EXISTS by_execution ON actions(uid, state);
 """
@@ -71,6 +74,11 @@ def _epoch(job):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def _attempt(job):
+    # Missing IDs in the original anomaly must not re-enable AI after manual acceptance.
+    return _epoch(dict(job, robotUuid=None, robotClientUuid=None))
+
+
 def reserved_for_manual(job):
     """A human's pending or unverified submission wins over background AI."""
     path = storage.DATA_DIR / _DB
@@ -78,9 +86,15 @@ def reserved_for_manual(job):
         return False
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-            return db.execute("""SELECT 1 FROM actions WHERE uid=? AND
+            if db.execute("""SELECT 1 FROM actions WHERE uid=? AND
                 (state IN ('waiting','sending','unknown') OR (state='accepted' AND epoch=?)) LIMIT 1""",
-                              (job.get("jobUuid"), _epoch(job))).fetchone() is not None
+                          (job.get("jobUuid"), _epoch(job))).fetchone():
+                return True
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retry_targets'").fetchone():
+                return False
+            return db.execute("""SELECT 1 FROM actions JOIN retry_targets USING(ticket)
+                WHERE uid=? AND state='accepted' AND attempt=? LIMIT 1""",
+                              (job.get("jobUuid"), _attempt(job))).fetchone() is not None
     except (OSError, sqlite3.Error):
         return True
 
@@ -133,7 +147,7 @@ def _local(uid, version, kind, scheduled=False):
     state = status_cn(job.get("status"))
     if state not in _STATUSES[kind] or (scheduled and kind == "stop" and state != "运行中"):
         raise Rejected("原执行已结束或不再满足操作条件。")
-    if not job.get("robotUuid"):
+    if kind not in ("retry", "idle") and not job.get("robotUuid"):
         raise Rejected("无法确认应用身份。")
     if kind in ("retry", "idle"):
         if not record or not is_pending(record, include_unfocused=True):
@@ -141,6 +155,16 @@ def _local(uid, version, kind, scheduled=False):
         latest = record.get("latestExecution") or {}
         if latest and (latest.get("jobUuid") != uid or status_cn(latest.get("status")) != "异常"):
             raise Rejected("发现其他重试或执行状态已变化。")
+        origin = record["job"]
+        if origin.get("robotUuid") and job.get("robotUuid") and origin["robotUuid"] != job["robotUuid"]:
+            raise Rejected("运行记录与原异常的应用身份不一致，请先同步。")
+        # A later attempt of the same execution may run on a different machine.
+        same_attempt = all(job.get(k) and job[k] == origin.get(k) for k in ("startTime", "endTime"))
+        machine = origin.get("robotClientUuid") if same_attempt else None
+        if machine and job.get("robotClientUuid") and machine != job["robotClientUuid"]:
+            raise Rejected("运行记录与原异常的机器人不一致，请先同步。")
+        if not job.get("robotUuid") or not job.get("robotClientUuid"):
+            job = dict(job, _original_app=origin.get("robotUuid"), _original_machine=machine)
         _, chain = chain_for(uid)
         if chain.get("current_job_uuid") != uid:
             raise Rejected("已有新的执行，请核对最新执行记录。")
@@ -152,13 +176,12 @@ def _local(uid, version, kind, scheduled=False):
                 raise Rejected("已有重试，尚未查到新的失败结果。") from None
             if sent >= ended:
                 raise Rejected("此异常已有重试受理记录，请先同步。")
-    if (kind == "again" or scheduled) and not job.get("robotClientUuid"):
+    if (kind == "again" or (scheduled and kind == "stop")) and not job.get("robotClientUuid"):
         raise Rejected("原机器人身份不完整，请到影刀控制台核对。")
     return job
 
 
-def _verify(client, job):
-    detail = client.query_job(job["jobUuid"])
+def _check_detail(job, detail):
     if (detail.get("jobUuid") != job["jobUuid"] or detail.get("robotUuid") != job["robotUuid"]
             or status_cn(detail.get("status")) != status_cn(job["status"])):
         raise Rejected("影刀执行状态或应用身份已变化，请同步。")
@@ -170,6 +193,42 @@ def _verify(client, job):
     return detail
 
 
+def _verify(client, job):
+    return _check_detail(job, client.query_job(job["jobUuid"]))
+
+
+def _bind(job, app, machine):
+    # Only complete missing fields. Any conflicting local evidence invalidates this ticket.
+    for key, value in (("robotUuid", app), ("robotClientUuid", machine)):
+        if not isinstance(value, str) or not value.strip() or len(value) > 200:
+            raise Rejected("影刀详情缺少应用或机器人 ID，请同步后重试。")
+        if job.get(key) and job[key] != value:
+            raise Rejected("应用或原机器人已变化，请同步后核对。")
+    if ((job.get("_original_app") and job["_original_app"] != app)
+            or (job.get("_original_machine") and job["_original_machine"] != machine)):
+        raise Rejected("影刀详情与原异常身份不一致，请同步后核对。")
+    return dict(job, robotUuid=app, robotClientUuid=machine)
+
+
+def _resolve_retry(job):
+    # Read only by execution ID. Never infer an app or machine from its name.
+    try:
+        start, end = (datetime.fromisoformat(job[k]) for k in ("startTime", "endTime"))
+        if end < start:
+            raise ValueError()
+    except (KeyError, TypeError, ValueError):
+        raise Rejected("本次失败的起止时间不完整，请先同步再重试。") from None
+    try:
+        detail = YingdaoClient().query_job(job["jobUuid"])
+    except Exception:
+        raise Rejected("未能读取原执行详情，请检查影刀 API 连接和授权后重试。") from None
+    if not isinstance(detail, dict):
+        raise Rejected("影刀未返回有效的原执行详情，请先同步。")
+    target = _bind(job, detail.get("robotUuid"), detail.get("robotClientUuid"))
+    _check_detail(target, detail)
+    return target
+
+
 def _machine(client, job):
     uid = job["robotClientUuid"]
     device = client._post("/oapi/dispatch/v2/client/query", {"robotClientUuid": uid})["data"]
@@ -178,9 +237,26 @@ def _machine(client, job):
     return device
 
 
-def _idle(client, job, device):
-    if device.get("status") != "idle" or device.get("jobUuid"):
+def _idle(client, job, device, detail):
+    if device.get("status") != "idle":
         return False
+    # Some idle machines retain a reference to the last completed/failed run.
+    # Absence of queued work alone cannot prove that this reference is stale.
+    ref = device.get("jobUuid")
+    if ref is not None and ref != "":
+        if not isinstance(ref, str) or not ref.strip() or len(ref) > 200:
+            return False
+        last = detail if ref == job["jobUuid"] else client.query_job(ref)
+        if (not isinstance(last, dict) or last.get("jobUuid") != ref
+                or last.get("robotClientUuid") != job["robotClientUuid"]
+                or status_cn(last.get("status")) not in ("完成", "异常", "已停止")):
+            return False
+        try:
+            ended = datetime.fromisoformat(last["endTime"]).timestamp() * 1000
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            return False
+        if not 0 < ended <= _now():
+            return False
     # An idle client can still have a newly submitted job waiting in the queue.
     data = client._post("/oapi/dispatch/v2/job/list", {
         "robotClientUuid": job["robotClientUuid"],
@@ -271,23 +347,31 @@ def _dispatch(db, item, scheduled):
     if not idle and now > item["due"] + _GRACE:
         return _set(db, ticket, "skipped", "错过触发时间，未补发。")
     try:
-        job = _local(uid, item["version"], kind, scheduled)
-        if _epoch(job) != item["epoch"]:
-            raise Rejected(_CONFLICT)
+        binding = db.execute("SELECT app,client FROM retry_targets WHERE ticket=?", (ticket,)).fetchone()
+
+        def current_target():
+            job = _local(uid, item["version"], kind, scheduled)
+            if binding:
+                job = _bind(job, *binding)
+            if _epoch(job) != item["epoch"]:
+                raise Rejected(_CONFLICT)
+            return job
+
+        job = current_target()
         client = YingdaoClient()
         device = _machine(client, job) if scheduled or kind == "again" else None
-        if idle and not _idle(client, job, device):
-            return _set(db, ticket, "waiting", "等待原机器人在线、空闲且队列为空。", _now() + 30000)
+        if idle and device.get("status") != "idle":
+            return _set(db, ticket, "waiting", "等待原机器人在线并空闲。", _now() + 30000)
         if device and device.get("status") not in {"running", "allocated", "idle"}:
             raise Rejected("机器人离线或状态未知，未执行。")
         detail = _verify(client, job)
+        if idle and not _idle(client, job, device, detail):
+            return _set(db, ticket, "waiting", "等待确认原机器人无在途任务且队列为空。", _now() + 30000)
         payload = _repeat(detail, device, ticket) if kind == "again" else None
         # No anomaly lock spans a network call. Repeat the local version check
         # immediately before durably marking the request as in flight.
         with storage.anomaly_transaction():
-            current = _local(uid, item["version"], kind, scheduled)
-            if _epoch(current) != item["epoch"]:
-                raise Rejected(_CONFLICT)
+            current_target()
             if _now() > (item["created"] + _DAY if idle else item["due"] + _GRACE):
                 raise Rejected("核对超出触发时间，未补发。")
             _set(db, ticket, "sending", _UNKNOWN)
@@ -357,11 +441,20 @@ class WebActions:
         job = _local(uid, version, kind, scheduled)
         if body.get("state") != status_cn(job.get("status")):
             raise Rejected(_CONFLICT)
+        if db.execute("SELECT 1 FROM actions WHERE uid=? AND state='waiting'", (uid,)).fetchone():
+            raise Rejected("已有预约或提交记录，请先核对最新执行结果。")
+        partial = kind in ("retry", "idle") and (not job.get("robotUuid") or not job.get("robotClientUuid"))
+        if partial:
+            job = _resolve_retry(job)
+            # The read may have taken time. Recheck the user's selection before enqueueing.
+            fresh = _local(uid, version, kind, scheduled)
+            if _epoch(_bind(fresh, job["robotUuid"], job["robotClientUuid"])) != _epoch(job):
+                raise Rejected(_CONFLICT)
         epoch = _epoch(job)
-        if db.execute("""SELECT 1 FROM actions WHERE uid=? AND
-                      (state='waiting' OR (epoch=? AND (state IN ('sending','unknown')
-                       OR (state='accepted' AND (kind!='again' OR due>?)))))""",
-                      (uid, epoch, now - _GRACE)).fetchone():
+        if db.execute("""SELECT 1 FROM actions LEFT JOIN retry_targets USING(ticket)
+                      WHERE uid=? AND (epoch=? OR attempt=?) AND (state IN ('sending','unknown')
+                      OR (state='accepted' AND (kind!='again' OR due>?)))""",
+                      (uid, epoch, _attempt(job), now - _GRACE)).fetchone():
             raise Rejected("已有预约或提交记录，请先核对最新执行结果。")
         if scheduled and db.execute("SELECT COUNT(*) FROM actions WHERE state='waiting'").fetchone()[0] >= 100:
             raise Rejected("已有 100 个待触发操作，请先处理已有预约。")
@@ -370,6 +463,9 @@ class WebActions:
                        (ticket, uid, kind, "waiting" if scheduled else "checking", _display(task_name(job), 160),
                         _display(job.get("robotClientName"), 100), version, epoch, now, due, due,
                         "等待原机器人空闲。" if kind == "idle" else "等待触发。" if scheduled else "核对中断，未提交。"))
+            if partial:
+                db.execute("INSERT INTO retry_targets VALUES (?,?,?,?)",
+                           (ticket, job["robotUuid"], job["robotClientUuid"], _attempt(job)))
         if scheduled:
             return {"state": "waiting", "message": "已添加，可在定时管理查看或撤销。"}
         row = db.execute("SELECT * FROM actions WHERE ticket=?", (ticket,)).fetchone()
