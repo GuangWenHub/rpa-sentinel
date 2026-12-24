@@ -76,6 +76,52 @@ class WebRecordsTests(unittest.TestCase):
         storage.write_json("settings.json", {"loop_task_names": ["高级应用"]})
         self.assertEqual(self.records("runs", excludeLoop=True)["total"], 0)
 
+    def test_verified_failure_summary_is_display_only(self):
+        uid = "00000000-0000-0000-0000-000000000001"
+        job = self.sample(uid, robotClientUuid="test-client", robotUuid="test-app")
+        job["failureEvents"] = [{"start": int(datetime.fromisoformat(job["startTime"]).timestamp()*1000),
+                                 "end": int(datetime.fromisoformat(job["endTime"]).timestamp()*1000)}]
+        self.put([job], [{"job": job, "needsAttention": True}])
+        original = {p: p.read_bytes() for p in self.root.iterdir()}
+        detail = {**job, "remark": " ", "jobRemark": "【" + uid + "】报表日期异常 token=unsafe",
+                  "screenshotUrl": "https://example.invalid/unsafe"}
+        before = self.records()["rows"][0]
+        for change in ({"jobUuid": "different"}, {"startTime": ""}, {"status": "finish"},
+                       {"endTime": job["startTime"]}, {"robotClientUuid": "different"},
+                       {"robotUuid": "different"}, {"jobRemark": "【" + uid[:-1] + "2】错配"}):
+            with self.assertRaises(ValueError):
+                web_records.cache_failure_detail(uid, {**detail, **change})
+        self.assertTrue(web_records.cache_failure_detail(uid, detail))
+        self.assertFalse(web_records.cache_failure_detail(uid, detail))
+        self.api = WebRecords()
+        for view in ("attention", "runs"):
+            item = self.records(view, q="报表日期异常")["rows"][0]
+            self.assertEqual(item["summary"], "报表日期异常 …")
+            self.assertEqual(item["mark"], before["mark"])
+            self.assertEqual(item["revision"], before["revision"])
+        for p, value in original.items():
+            self.assertEqual(p.read_bytes(), value)
+        self.put([self.sample(uid, minutes=65)], [{"job": job, "needsAttention": True}])
+        self.assertEqual(self.records()["rows"][0]["summary"], "")
+
+    def test_reject_conflicting_snapshot_or_recycled_run(self):
+        job = self.sample(robotClientUuid="test-client")
+        issue = {"job": {**job, "robotClientUuid": "other"}, "needsAttention": True}
+        detail = {**job, "remark": "报表日期异常"}
+        self.put([job], [issue])
+        with self.assertRaises(ValueError):
+            web_records.cache_failure_detail("example", detail)
+        self.put([job], recycled=[{"job": job}])
+        with self.assertRaises(ValueError):
+            web_records.cache_failure_detail("example", detail)
+
+    def test_existing_failure_summary_is_not_replaced(self):
+        job = self.sample(remark="已有错误")
+        self.put([job], [{"job": job, "needsAttention": True}])
+        with self.assertRaises(ValueError):
+            web_records.cache_failure_detail("example", self.sample(remark="不同错误"))
+        self.assertEqual(self.records()["rows"][0]["summary"], "已有错误")
+
     def test_mark_restore_and_stale_write_protection(self):
         job = self.sample()
         self.put([job], [{"job": job, "needsAttention": True}])
