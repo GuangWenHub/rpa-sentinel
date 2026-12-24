@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
 from functools import wraps
+from time import monotonic
 
 from .codex_ai import analyze, next_attempt_time
 from .ai_backend import AIUnavailable
@@ -14,7 +15,7 @@ from .console_recovery import ConsoleRetryLookup
 from .roster import workday
 from .rules import annotate_attention, is_loop_task, normalize_job, task_name
 from .storage import anomaly_transaction, operation_lock, housekeeping, read_json, read_ndjson, record_diagnostic, write_json, write_ndjson
-from .yingdao import OpenAPIError, YingdaoClient, status_cn
+from .yingdao import OpenAPIError, SCREENSHOT_FIELDS, YingdaoClient, status_cn, without_image_links
 from .execution_history import retain_failure
 from .terminal_sync import sync_terminal_states
 
@@ -66,7 +67,7 @@ def _scan_window(state: dict, now: datetime) -> tuple[datetime, datetime, bool]:
 
 
 def _merge(existing: list[dict], incoming: list[dict], *, details: bool = False) -> list[dict]:
-    by_id = {str(x.get("jobUuid")): normalize_job(dict(x)) for x in existing if x.get("jobUuid")}
+    by_id = {str(x.get("jobUuid")): normalize_job(without_image_links(dict(x))) for x in existing if x.get("jobUuid")}
     for row in incoming:
         key = str(row.get("jobUuid", ""))
         if key:
@@ -77,7 +78,7 @@ def _merge(existing: list[dict], incoming: list[dict], *, details: bool = False)
             evidence = retain_failure(old, row)
             old.update(row)
             if evidence: old["firstFailure"] = evidence
-            by_id[key] = normalize_job(old)
+            by_id[key] = normalize_job(without_image_links(old))
     return sorted(by_id.values(), key=lambda x: str(x.get("triggerTime", "")), reverse=True)
 
 
@@ -88,6 +89,7 @@ def _merge_detail(original: dict, detail: dict) -> dict:
     identity = {"taskName", "triggerTime", "robotName", "robotUuid", "scheduleUuid", "robotClientUuid", "robotClientName"}
     result.update({key: value for key, value in detail.items()
                    if key != "executionTracking" and (key not in identity or value not in (None, ""))})
+    without_image_links(result)
     result["statusCn"] = status_cn(result.get("status"))
     if evidence: result["firstFailure"] = evidence
     return normalize_job(result)
@@ -117,7 +119,7 @@ def _refresh_active_jobs(rows: list[dict], incoming: list[dict], client) -> tupl
                 if not isinstance(detail, dict) or str(detail.get("jobUuid") or "") != uid or not detail.get("status"):
                     raise ValueError("Invalid tracked execution detail")
                 job.update(_merge_detail(job, detail))
-                observations.append(job)
+                observations.append(detail)
             except Exception:
                 tracking["state"] = "query_failed"
                 job["executionTracking"] = tracking
@@ -135,14 +137,119 @@ def _refresh_active_jobs(rows: list[dict], incoming: list[dict], client) -> tupl
 
 
 def _screenshot_url(detail: dict) -> str:
-    for key in ("errorScreenshot", "screenshotUrl", "errorScreenshotUrl", "imageUrl"):
+    for key in SCREENSHOT_FIELDS[:-1]:
         if detail.get(key):
             return str(detail[key])
-    for item in detail.get("screenshots", []) or []:
+    items = detail.get("screenshots")
+    for item in items if isinstance(items, list) else []:
         if isinstance(item, str): return item
         if isinstance(item, dict) and (item.get("url") or item.get("downloadUrl")):
             return str(item.get("url") or item.get("downloadUrl"))
     return ""
+
+
+def _failure_window(job):
+    try:
+        start, end = (int(datetime.fromisoformat(job[key].replace("Z", "+00:00")).timestamp() * 1000)
+                      for key in ("startTime", "endTime"))
+        if 0 < start <= end:
+            return start, end
+    except (KeyError, AttributeError, ValueError, OSError, OverflowError, TypeError):
+        pass
+    return None
+
+
+def _same_failure(reference, detail):
+    if not isinstance(detail, dict) or status_cn(detail.get("status")) != "异常" or detail.get("executionIssue"):
+        return False
+    window = _failure_window(reference)
+    return bool(window and window == _failure_window(detail) and reference.get("jobUuid") == detail.get("jobUuid")
+                and all(not reference.get(k) or reference[k] == detail.get(k) for k in ("robotUuid", "robotClientUuid")))
+
+
+def _supplement_images(client, anomalies, rows, details, *, known=None, manual=False):
+    """Enrich only the matching failure. Never use picture evidence to reconcile status."""
+    plugin = getattr(client, "source", None) == "plugin"
+    if plugin and getattr(client, "mode", None) != "fallback":
+        return
+    fresh = {}
+    for detail in details:
+        uid = detail.get("jobUuid")
+        if not uid:
+            continue
+        previous = fresh.get(uid)
+        # Some lists include the image even if the matching detail omits it.
+        if (previous and _screenshot_url(previous) and not _screenshot_url(detail)
+                and _same_failure(previous, detail)):
+            detail = {**detail, "screenshotUrl": _screenshot_url(previous)}
+        fresh[uid] = detail
+    if not fresh:
+        return
+    jobs = {r["jobUuid"]: r for r in rows if r.get("jobUuid") in fresh}
+    now = int(datetime.now().timestamp())
+    api = None
+    remaining = 10
+    deadline = monotonic() + 20
+    known = known if known is not None else set(fresh)
+    candidates = [r for r in anomalies if r.get("job", {}).get("jobUuid") in jobs]
+
+    def priority(record):
+        # Rotate the budget even when the first page never has any screenshots.
+        return (record["job"]["jobUuid"] in known, record.get("screenshotCheck", {}).get("at", 0))
+
+    for record in sorted(candidates, key=priority):
+        original = record["job"]
+        uid = original["jobUuid"]
+        row, observed = jobs.get(uid), fresh.get(uid)
+        if (not row or not is_pending(record, include_unfocused=True) or original.get("executionIssue")
+                or status_cn(observed.get("status")) != "异常" or observed.get("executionIssue")):
+            continue
+        if original.get("screenshotPath"):
+            continue
+        elif not _same_failure(original, observed):
+            # A fresh API detail can omit the start time or app identity. Only
+            # the first discovery can use its own image without a second lookup.
+            if (plugin or uid in known or not _screenshot_url(observed)
+                    or any(observed.get(k) and original.get(k) and observed[k] != original[k]
+                           for k in ("startTime", "endTime", "robotUuid", "robotClientUuid"))):
+                continue
+        detail, downloader = observed, client
+        if plugin:
+            window = _failure_window(observed)
+            if not remaining or monotonic() >= deadline:
+                break
+            if not window or not (observed.get("robotUuid") or observed.get("robotClientUuid")):
+                continue
+            previous = record.get("screenshotCheck") or {}
+            if (not manual and previous.get("window") == list(window)
+                    and 0 <= now - previous.get("at", 0) < 1800):
+                continue
+            remaining -= 1
+            check = record["screenshotCheck"] = {"at": now, "window": list(window)}
+            try:
+                if api is None:
+                    api = client.api_factory()
+                detail, downloader = api.query_job(uid), api
+            except Exception as exc:
+                check["error"] = type(exc).__name__
+                if api is None or (isinstance(exc, OpenAPIError) and (exc.auth or exc.limited or exc.expired)):
+                    break
+                continue
+            if not _same_failure(observed, detail):
+                check["error"] = "identity_mismatch"
+                continue
+        url = _screenshot_url(detail)
+        if not url:
+            continue
+        try:
+            path = downloader.download_screenshot(url, uid)
+        except Exception as exc:
+            original["screenshotError"] = type(exc).__name__
+            continue
+        if path:
+            original["screenshotPath"] = row["screenshotPath"] = path
+            original.pop("screenshotError", None)
+            record.pop("screenshotCheck", None)
 
 
 def _upsert_anomalies(rows: list[dict], previous: list[dict]) -> list[dict]:
@@ -274,6 +381,7 @@ def run_scan(force: bool = False, analyze_ai: bool = True) -> dict:
     issue_snapshots = [deepcopy(r) for r in rows if r.get("executionIssue") and str(r.get("jobUuid")) not in known
                        and str(r.get("jobUuid")) not in recycled_ids and not _outside_anomaly_retention(r)]
     queried_details = set()
+    discovered_details = []
     for job in rows:
         is_issue = bool(job.get("executionIssue"))
         is_error = is_issue or str(job.get("statusCn")) == "异常" or str(job.get("status", "")).lower() in ("error", "failed", "fail", "timeout")
@@ -283,13 +391,12 @@ def run_scan(force: bool = False, analyze_ai: bool = True) -> dict:
                 if detail is None:
                     queried_details.add(str(job.get("jobUuid")))
                     detail = client.query_job(str(job.get("jobUuid")))
-                job.update(_merge_detail(job, detail))
+                    if detail.get("jobUuid") != job.get("jobUuid"):
+                        raise ValueError("执行身份不匹配")
+                    job.update(_merge_detail(job, detail))
                 if is_issue:
                     fresh = _merge(fresh, [job])
-                url = _screenshot_url(detail)
-                if url:
-                    try: job["screenshotPath"] = client.download_screenshot(url, str(job.get("jobUuid")))
-                    except Exception as exc: job["screenshotError"] = str(exc)
+                discovered_details.append(detail)
             except Exception as exc:
                 job["detailQueryError"] = str(exc)
 
@@ -298,6 +405,8 @@ def run_scan(force: bool = False, analyze_ai: bool = True) -> dict:
     queue = deepcopy(queue_snapshot)
     observations, recovery_stats = reconcile_pending(anomalies, fresh, read_json("retry_chains.json", {}), client, queue, batch_size=settings.get("recovery_batch_size", 50))
     rows = annotate_attention(_merge(rows, observations, details=True), settings.get("loop_error_threshold", 5), settings.get("loop_task_names", ()))
+    _supplement_images(client, anomalies, rows,
+                       [*incoming, *tracked_observations, *discovered_details, *observations], known=known)
     write_json("run_records.json", rows)
     notices: list[dict] = [
         {"type": "new_error", "jobUuid": x.get("job", {}).get("jobUuid"), "title": task_name(x.get("job", {})), "message": "发现新的需关注异常"}
@@ -373,6 +482,20 @@ def _sync_pending(console) -> dict:
         # execution to the statistics cache when it has not been discovered.
         known = {row.get("jobUuid") for row in cached_jobs}
         observations.extend(job for job in extra if job["jobUuid"] in known)
+    # Keep network operations outside the anomaly lock.
+    failures = [job for job in observations if status_cn(job.get("status")) == "异常"]
+    if failures:
+        if not cached_jobs:
+            cached_jobs = read_json("run_records.json", [])
+        raw_ids = {job["jobUuid"] for job in failures}
+        merged_images = _merge([r for r in cached_jobs if r.get("jobUuid") in raw_ids], failures, details=True)
+        _supplement_images(client, anomalies, merged_images, failures, manual=True)
+        enriched = {row["jobUuid"]: row for row in merged_images}
+        for job in failures:
+            row = enriched[job["jobUuid"]]
+            for field in ("screenshotPath",):
+                if row.get(field):
+                    job[field] = row[field]
     with anomaly_transaction():
         current = read_ndjson("anomalies.ndjson")
         recycled = {str(r.get("job", {}).get("jobUuid")) for r in read_ndjson("recycle_bin.ndjson")}
