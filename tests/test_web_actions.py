@@ -241,6 +241,124 @@ class LiveActionTests(unittest.TestCase):
         self.client.retry_job.assert_called_once()
         self.assertEqual(sorted(i["state"] for i in self.history()), ["accepted", "waiting"])
 
+    def waiting_timeout(self, *, complete=False):
+        stamp = "2025-01-01 08:00:00"
+        self.job.update(triggerTime=stamp, remark="任务等待运行超时。原因：机器人未连接")
+        self.detail.update(createTime=stamp, remark=self.job["remark"], startTime=None, endTime=None)
+        if not complete:
+            self.job.pop("robotUuid")
+        self.save()
+
+    def test_unstarted_timed_retry_uses_creation_not_fabricated_run_times(self):
+        self.waiting_timeout()
+        body = self.body()
+        self.machine["status"] = "offline"
+        self.assertEqual(self.web.handle("schedule", body)["state"], "waiting")
+        self.client.query_job.assert_called_once_with("run")
+        self.assertIsNone(self.web.tick())
+        self.machine["status"] = "idle"
+        self.clock += 600000
+        self.assertEqual(actions.WebActions().tick()["state"], "accepted")
+        self.assertEqual(self.client.query_job.call_count, 2)
+        self.client.retry_job.assert_called_once_with("run")
+        self.assertTrue(actions.reserved_for_manual(self.job))
+        self.assertNotIn("startTime", storage.read_json("run_records.json", [])[0])
+        with self.assertRaises(ValueError):
+            self.web.handle("schedule", self.body("idle"))
+
+    def test_unstarted_idle_retry_waits_until_reconnected_and_queue_empty(self):
+        self.waiting_timeout()
+        self.machine.update(status="offline", jobUuid="run")
+        self.assertEqual(self.web.handle("schedule", self.body("idle"))["state"], "waiting")
+        self.assertEqual(self.web.tick()["state"], "waiting")
+        self.job.update(robotUuid="app", startTime="", endTime=None)
+        self.save()
+        self.machine.update(status="idle")
+        self.queue["dataList"] = [{"status": "waiting"}]
+        self.clock += 30000
+        self.assertEqual(actions.WebActions().tick()["state"], "waiting")
+        self.client.retry_job.assert_not_called()
+        self.queue["dataList"] = []
+        self.clock += 30000
+        self.assertEqual(actions.WebActions().tick()["state"], "accepted")
+        self.client.retry_job.assert_called_once_with("run")
+        self.assertIsNone(self.web.tick())
+
+    def test_unstarted_timeout_rejects_unrelated_or_incomplete_evidence(self):
+        self.waiting_timeout()
+        for change in ({"jobUuid": "other"}, {"status": "running"}, {"robotUuid": None},
+                       {"robotClientUuid": "other"}, {"remark": "执行超时"}, {"createTime": None},
+                       {"createTime": "2025-01-01 08:00:01"}, {"startTime": self.job["triggerTime"]},
+                       {"endTime": self.job["triggerTime"]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.client.query_job.side_effect = lambda uid: {**self.detail, **change}
+                self.web.handle("schedule", self.body("idle"))
+        self.client.query_job.side_effect = lambda uid: self.detail
+        self.record["job"] = dict(self.job, robotClientUuid="other")
+        self.save()
+        with self.assertRaises(ValueError):
+            self.web.handle("schedule", self.body())
+        self.record["job"] = self.job
+        self.job["triggerTime"] = "invalid"
+        self.save()
+        with self.assertRaises(ValueError):
+            self.web.handle("schedule", self.body())
+        self.job.update(triggerTime=self.detail["createTime"], remark="执行失败")
+        self.save()
+        with self.assertRaises(ValueError):
+            self.web.handle("schedule", self.body())
+        self.assertFalse(self.history())
+        self.client.retry_job.assert_not_called()
+
+    def test_unstarted_timeout_checks_again_even_with_both_local_ids(self):
+        self.waiting_timeout(complete=True)
+        original = dict(self.detail)
+        for change in ({"remark": "执行失败"}, {"createTime": "2025-01-01 08:00:02"},
+                       {"robotUuid": "changed"}, {"status": "finish"}, {"startTime": self.job["triggerTime"]}):
+            self.detail = dict(original)
+            self.assertEqual(self.web.handle("schedule", self.body("idle"))["state"], "waiting")
+            self.detail.update(change)
+            self.assertEqual(self.web.tick()["state"], "skipped")
+        self.client.retry_job.assert_not_called()
+
+    def test_unstarted_batch_binds_each_original_and_blocks_duplicate_tickets(self):
+        self.waiting_timeout()
+        self.create_batch("retry", 2)
+        self.assertEqual(len(self.history()), 2)
+        self.clock += 600000
+        self.web.tick()
+        self.assertEqual(sorted(c.args[0] for c in self.client.retry_job.call_args_list), ["run-0", "run-1"])
+        self.assertIsNone(self.web.tick())
+
+    def test_unstarted_legacy_unknown_does_not_enable_another_retry(self):
+        self.waiting_timeout(complete=True)
+        self.web.handle("schedule", self.body("idle"))
+        with closing(actions._connect()) as db, db:
+            db.execute("UPDATE actions SET epoch='legacy', state='unknown'")
+            db.execute("DELETE FROM retry_targets")
+        with self.assertRaises(ValueError):
+            self.web.handle("schedule", self.body())
+        self.client.retry_job.assert_not_called()
+
+    def test_unstarted_timeout_must_not_ignore_an_unrelated_idle_reference(self):
+        self.waiting_timeout()
+        self.machine["jobUuid"] = "unrelated"
+        self.client.query_job.side_effect = lambda uid: dict(self.detail, jobUuid=uid)
+        self.web.handle("schedule", self.body("idle"))
+        self.assertEqual(self.web.tick()["state"], "waiting")
+        self.client.retry_job.assert_not_called()
+        self.assertTrue(actions.reserved_for_manual(dict(self.job, triggerTime="bad")))
+
+    def test_unstarted_timeout_unknown_submission_remains_blocked(self):
+        self.waiting_timeout()
+        self.client.retry_job.side_effect = TimeoutError()
+        self.assertEqual(self.web.handle("action", self.body())["state"], "unknown")
+        self.job.update(robotUuid="app", startTime=None, endTime="")
+        self.save()
+        with self.assertRaises(ValueError):
+            self.web.handle("schedule", self.body("idle"))
+        self.client.retry_job.assert_called_once_with("run")
+
     def test_missing_timestamps_or_local_identity_conflict_do_not_book(self):
         self.partial_run("robotUuid")
         self.job.pop("startTime")
