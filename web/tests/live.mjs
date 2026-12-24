@@ -30,6 +30,7 @@ const origin = 'http://127.0.0.1:50124',
   key = 'b'.repeat(43)
 const row = {
   id: 'a1',
+  hasScreenshot: true,
   name: '报表导出_测试一',
   robot: 'bot-01',
   state: '异常',
@@ -116,6 +117,10 @@ try {
         row.revision += '1'
         row.mark = body.mark
         return send(row)
+      case 'screenshot':
+        return send({
+          image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pZkAAAAASUVORK5CYII=',
+        })
       case 'records':
         return send({
           rows: body.q === 'abc' ? [] : body.view === 'runs' ? data : [row],
@@ -180,11 +185,46 @@ try {
   const record = loc('[data-execution=a1]')
   await record.waitFor()
   await shot('errors')
+  // Visibility alone does not prove that a native modal receives pointer input.
+  const viewer = loc('dialog[open]:has(> section > .live-zoom)')
+  const detailDialog = loc('dialog[open]:has(> section > .live-detail)')
+  const assertFront = async () => {
+    await viewer.locator('img').waitFor()
+    assert.equal(await loc('dialog[open]').count(), 2)
+    assert.ok(await viewer.evaluate((el) => el.contains(document.activeElement)))
+    assert.ok(
+      await viewer.evaluate((el) => el.contains(document.elementFromPoint(innerWidth / 2, innerHeight / 2))),
+      'The enlarged screenshot must be above execution details',
+    )
+  }
+  const direct = record.getByTitle('查看异常截图')
+  for (const [width, height] of [[1908, 918], [1475, 724], [1154, 724], [390, 724]]) {
+    await page.setViewportSize({ width, height })
+    const from = events.length
+    await direct.click()
+    await assertFront()
+    if (width === 1908 || width === 1154) await viewer.getByTitle('关闭').click()
+    else await page.keyboard.press('Escape')
+    await viewer.waitFor({ state: 'detached' })
+    await detailDialog.locator('img').first().waitFor()
+    assert.ok(await detailDialog.evaluate((el) => el.contains(document.activeElement)))
+    assert.equal(events.slice(from).filter((e) => e.endpoint === 'screenshot').length, 1)
+    await page.keyboard.press('Escape')
+    await detailDialog.waitFor({ state: 'detached' })
+    assert.ok(await direct.evaluate((el) => el === document.activeElement))
+  }
+  await page.setViewportSize({ width: 1154, height: 724 })
   await record.getByText('已解决', { exact: true }).click()
   await loc('.live-muted .badge').waitFor()
   await page.keyboard.press('Control+z')
   await record.locator('.badge').getByText('待处理', { exact: true }).waitFor()
   await record.getByText('详情', { exact: true }).click()
+  await loc('.live-detail img').waitFor()
+  assert.deepEqual(events.findLast((e) => e.endpoint === 'screenshot').body, { id: 'a1' })
+  await loc('.live-detail img').click()
+  await assertFront()
+  await page.keyboard.press('Escape')
+  await loc('.live-zoom').waitFor({ state: 'hidden' })
   assert.ok((await loc('dialog[open]').innerText()).includes('定位导出'))
   await page.keyboard.press('Escape')
   await btn('显示列').click()

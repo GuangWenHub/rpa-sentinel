@@ -227,6 +227,27 @@ def _mark(body):
     return {"ok": True, "id": uid, "mark": mark, "revision": row_revision(job, record)}
 
 
+def _failure_text(job):
+    """Keep a verified prefix out of the visible summary, never whitelist a whole line."""
+    for key in ("issueSummary", "remark", "jobRemark", "message", "errorMessage", "errorMsg"):
+        raw = job.get(key)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        text = raw.strip()
+        prefix = re.match(r"^(?:【([a-f0-9-]{36})】|\[([a-f0-9-]{36})\])", text, re.I)
+        if prefix:
+            marker = prefix[1] or prefix[2]
+            if (not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", marker, re.I)
+                    or marker.lower() != str(job.get("jobUuid")).lower()):
+                continue
+            text = text[prefix.end():].strip()
+        if text:
+            safe = _display(text, 650)
+            if safe and safe != "…":
+                return safe
+    return ""
+
+
 def _base(job, loops, record=None, fact=None):
     uid = _uid(job)
     name = task_name(job)
@@ -243,7 +264,7 @@ def _base(job, loops, record=None, fact=None):
         failed = end or triggered
     streak = str(job.get("consecutiveErrorCount") or 0)
     advanced = bool(job.get("isAdvancedTask") or (not job.get("taskName") and job.get("robotName")))
-    summary = _display(job.get("issueSummary") or job.get("remark") or job.get("message")) if failed else ""
+    summary = _display(_failure_text(job)) if failed else ""
     return (uid, triggered, failed, _display(name, 240) or "未命名任务", _display(job.get("robotClientName"), 100),
             (end - start) // 1000 if start and end >= start else 0, state, advanced,
             int(streak) if streak.isdecimal() and len(streak) < 9 else 0, summary,
