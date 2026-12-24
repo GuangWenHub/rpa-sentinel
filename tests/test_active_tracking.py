@@ -70,7 +70,7 @@ class ActiveTrackingTests(unittest.TestCase):
         client = Mock(source="plugin", mode="plugin")
         api = client.api_factory.return_value
         def supplement(**options):
-            monitor._supplement_images(client, [record], [first.copy()], [first], **options)
+            monitor._supplement_evidence(client, [record], [first.copy()], [first], **options)
         supplement()
         client.api_factory.assert_not_called()
         client.mode = "fallback"
@@ -80,7 +80,7 @@ class ActiveTrackingTests(unittest.TestCase):
         api.query_job.assert_called_once_with("old-run")
         self.assertNotIn("private link", str(record))
         api.query_job.side_effect = None
-        valid = dict(first, screenshotUrl="test://image")
+        valid = dict(first, screenshotUrl="test://image", remark="sample issue")
         for changes in ({"jobUuid": "different"}, {"status": "finish"}, {"robotUuid": "other"},
                         {"startTime": None}, {"endTime": "2026-10-18 07:45:01"}, {"robotClientUuid": "wrong"}):
             api.query_job.return_value = {**valid, **changes}
@@ -91,7 +91,7 @@ class ActiveTrackingTests(unittest.TestCase):
         supplement(manual=True)
         supplement(manual=True)
         api.download_screenshot.assert_called_once_with("test://image", "old-run")
-        self.assertEqual(record, {"job": dict(first, screenshotPath="local-image")})
+        self.assertEqual(record, {"job": dict(first, screenshotPath="local-image", remark="sample issue")})
         client.query_job.assert_not_called()
 
     def test_supplement_ignores_handled_issues_and_limits_extra_requests(self):
@@ -103,7 +103,7 @@ class ActiveTrackingTests(unittest.TestCase):
         client = Mock(source="plugin", mode="fallback")
         api = client.api_factory.return_value
         api.query_job.side_effect = lambda uid: rows[int(uid)]
-        monitor._supplement_images(client, records, rows, rows, known={str(i) for i in range(15)})
+        monitor._supplement_evidence(client, records, rows, rows, known={str(i) for i in range(15)})
         calls = [call.args[0] for call in api.query_job.call_args_list]
         self.assertEqual(len(calls), 10)
         self.assertEqual(calls[0], "15")
@@ -111,7 +111,7 @@ class ActiveTrackingTests(unittest.TestCase):
         api.download_screenshot.assert_not_called()
 
         api.query_job.reset_mock()
-        monitor._supplement_images(client, records, rows, rows, manual=True)
+        monitor._supplement_evidence(client, records, rows, rows, manual=True)
         self.assertEqual({c.args[0] for c in api.query_job.call_args_list[:3]}, {"12", "13", "14"})
 
     def test_list_image_survives_missing_link_in_same_detail_but_not_changed_attempt(self):
@@ -122,9 +122,9 @@ class ActiveTrackingTests(unittest.TestCase):
         client.download_screenshot.return_value = "local-image"
         latest = dict(first, endTime="2026-10-18 07:50:00")
         signed = dict(first, screenshotUrl="test://only-list")
-        monitor._supplement_images(client, [record], [row], [signed, latest])
+        monitor._supplement_evidence(client, [record], [row], [signed, latest])
         client.download_screenshot.assert_not_called()
-        monitor._supplement_images(client, [record], [row], [signed, first])
+        monitor._supplement_evidence(client, [record], [row], [signed, first])
         client.download_screenshot.assert_called_once_with("test://only-list", "old-run")
         self.assertEqual(record["job"]["screenshotPath"], "local-image")
 
@@ -157,6 +157,64 @@ class ActiveTrackingTests(unittest.TestCase):
                 self.assertNotIn("private", str(error.exception))
                 self.assertEqual(path.read_bytes(), raw)
             self.assertEqual(list(folder.iterdir()), [path])
+
+    def test_keep_verified_error_even_when_image_present_absent_or_rejected(self):
+        first = dict(job(status="error"), robotClientUuid="machine", endTime="2026-10-18 07:45:00")
+        for image in ("present", "absent", "download_error"):
+            row = first.copy()
+            record = {"job": first.copy(), "handlingStatus": "pending", "aiState": "done"}
+            if image == "present":
+                record["job"]["screenshotPath"] = "old-image"
+            client = Mock(source="plugin", mode="fallback")
+            api = client.api_factory.return_value
+            detail = dict(first, jobRemark="报表加载失败 token=unsafe")
+            if image != "absent":
+                detail["screenshotUrl"] = "test://local"
+            api.query_job.return_value = detail
+            api.download_screenshot.side_effect = TimeoutError()
+            monitor._supplement_evidence(client, [record], [row], [first], manual=True)
+            for source in (row, record["job"]):
+                self.assertEqual(source["remark"], "报表加载失败 …")
+            self.assertNotIn("unsafe", str(record))
+            self.assertEqual((record["handlingStatus"], record["aiState"]), ("pending", "done"))
+            self.assertEqual(api.download_screenshot.call_count, int(image == "download_error"))
+            client.retry_job.assert_not_called()
+
+    def test_summary_is_never_taken_from_a_different_attempt(self):
+        first = dict(job(status="error"), robotClientUuid="machine", endTime="2026-10-18 07:45:00")
+        client = Mock(source="plugin", mode="fallback")
+        api = client.api_factory.return_value
+        existing = dict(first, screenshotPath="existing")
+        record = {"job": existing.copy()}
+        for change in ({"status": "finish"}, {"robotClientUuid": "mismatch"},
+                       {"endTime": "2026-10-18 07:45:03"}, {"jobUuid": "different"}):
+            api.query_job.return_value = {**first, **change, "remark": "不应采用"}
+            monitor._supplement_evidence(client, [record], [first.copy()], [first], manual=True)
+            self.assertEqual(record["job"], existing)
+        api.download_screenshot.assert_not_called()
+
+    def test_manual_sync_retains_late_summary_without_rerunning_analysis(self):
+        first = dict(job(status="error"), endTime="2026-10-18 07:45:00", screenshotPath="already-local")
+        storage.write_json("run_records.json", [first])
+        storage.write_ndjson("anomalies.ndjson", [{"job": first, "needsAttention": True, "aiState": "done"}])
+        self.client.query_job.side_effect = [dict(first, remark="延迟返回的报错"), first.copy()]
+        with patch.object(monitor, "analyze") as analyze:
+            for _ in range(2):
+                self.assertTrue(monitor.sync_pending()["ok"])
+            analyze.assert_not_called()
+        record, = storage.read_ndjson("anomalies.ndjson")
+        self.assertEqual(record["job"]["remark"], "延迟返回的报错")
+        self.assertEqual(record["job"]["screenshotPath"], "already-local")
+        self.assertEqual(record["aiState"], "done")
+
+    def test_later_detail_cannot_erase_list_summary_on_same_failure(self):
+        first = dict(job(status="error"), robotClientUuid="machine", endTime="2026-10-18 07:45:00")
+        client = Mock(source="plugin", mode="plugin")
+        record = {"job": first.copy()}
+        earlier = dict(first, jobRemark="窗口加载超时")
+        monitor._supplement_evidence(client, [record], [first.copy()], [earlier, first])
+        self.assertEqual(record["job"]["remark"], "窗口加载超时")
+        client.api_factory.assert_not_called()
 
     def test_scan_uses_configured_loop_threshold(self):
         rows = [job(str(i), "error") for i in range(3)]

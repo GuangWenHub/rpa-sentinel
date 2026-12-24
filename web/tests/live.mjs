@@ -30,6 +30,7 @@ const origin = 'http://127.0.0.1:50124',
   key = 'b'.repeat(43)
 const row = {
   id: 'a1',
+  hasScreenshot: true,
   name: '报表导出_测试一',
   robot: 'bot-01',
   state: '异常',
@@ -116,6 +117,10 @@ try {
         row.revision += '1'
         row.mark = body.mark
         return send(row)
+      case 'screenshot':
+        return send({
+          image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pZkAAAAASUVORK5CYII=',
+        })
       case 'records':
         return send({
           rows: body.q === 'abc' ? [] : body.view === 'runs' ? data : [row],
@@ -185,6 +190,12 @@ try {
   await page.keyboard.press('Control+z')
   await record.locator('.badge').getByText('待处理', { exact: true }).waitFor()
   await record.getByText('详情', { exact: true }).click()
+  await loc('.live-detail img').waitFor()
+  assert.deepEqual(events.findLast((e) => e.endpoint === 'screenshot').body, { id: 'a1' })
+  await loc('.live-detail img').click()
+  await loc('.live-zoom img').waitFor()
+  await page.keyboard.press('Escape')
+  await loc('.live-zoom').waitFor({ state: 'hidden' })
   assert.ok((await loc('dialog[open]').innerText()).includes('定位导出'))
   await page.keyboard.press('Escape')
   await btn('显示列').click()
