@@ -40,8 +40,22 @@ if (
   throw Error('请检查随附插件名称和版本号')
 bundle.filename = 'sentinel-browser-' + bundle.version + '.zip'
 
+function buildLabel() {
+  try {
+    const script = fileURLToPath(new URL('../scripts/delivery.py', import.meta.url))
+    return JSON.parse(execFileSync(process.env.PYTHON || 'python', ['-B', '-I', '-S', script, 'inspect'], {
+      encoding: 'utf8', windowsHide: true, timeout: 10000,
+    })).build
+  } catch {
+    return '源码包 · 未核实提交'
+  }
+}
+
 export default defineConfig(({ mode }) => ({
-  define: { __SENTINEL_PLUGIN__: JSON.stringify(bundle) },
+  define: {
+    __SENTINEL_PLUGIN__: JSON.stringify(bundle),
+    __SENTINEL_BUILD__: JSON.stringify(mode === 'live' ? buildLabel() : ''),
+  },
   plugins: [
     {
       name: 'sentinel-select-entry',
