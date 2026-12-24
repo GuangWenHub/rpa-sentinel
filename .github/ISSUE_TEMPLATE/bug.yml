@@ -1,0 +1,27 @@
+name: 缺陷报告
+description: 指明可复现的场景、影响及验收条件
+title: "[缺陷] "
+body:
+  - type: markdown
+    attributes:
+      value: 只提供脱敏文本或合成样例。不要上传业务数据、日志原文、真实截图、授权码和配置文件。
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 版本、入口和最小复现步骤
+      placeholder: 在哪个版本、哪个页面，按什么顺序操作
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 实际结果与预期结果
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收条件与同类场景
+      description: 给出修好后可以直接观察到的行为和不能破坏的行为。
+    validations:
+      required: true

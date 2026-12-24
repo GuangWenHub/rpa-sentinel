@@ -1,0 +1,27 @@
+name: 功能或维护
+description: 描述能独立验证和撤回的变更
+title: "[需求] "
+body:
+  - type: markdown
+    attributes:
+      value: 请用合成数据描述预期，勿附账号、业务记录或配置文件。
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 使用场景与交付结果
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 范围、依赖和风险
+      description: 哪些前置任务必须完成，哪些行为要保持不变
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 可观察的验收条件
+      description: 列出成功、失败、中断恢复和兼容性要求中适用的部分。
+    validations:
+      required: true

@@ -122,6 +122,19 @@ Python 测试只在隔离副本运行。启动器仅复制源码和必要的模�
 
 ## 贡献与反馈
 
+每项改动先建或复用 [Issue](https://github.com/GuangWenHub/rpa-sentinel/issues/new/choose)，写清验收条件和影响范围。短分支默认面向 `main`。PR 中给出复现、回归与恢复证据。GitHub 用 [Windows 工作流](./.github/workflows/sentinel.yml) 执行隔离测试、源码检查、依赖审计与两套 Web 构建、浏览器验收。两项检查通过后再合并。详见 [项目技能与交付约定](./AGENTS.md#开发与验收分工)。
+
+| 在仓库根目录运行 | 用途 |
+| --- | --- |
+| `python -B -I -S scripts/check_source.py --self-test --since origin/main` | 推送前查索引及所有新提交。先同步主线，另行审查业务内容 |
+| `python scripts/delivery.py inspect` | 查看源码提交、文件树、版本和本地差异数 |
+| `python scripts/delivery.py rehearse HEAD` | 从指定提交还原到临时空目录，逐文件核对 Git 对象，结束后清理。也可指定已核实的旧提交 |
+| `python scripts/delivery.py metrics` | 通过已授权的 GitHub CLI 只读汇总本仓库已合并 PR、直接进入主线数、合并耗时中位数、开放 PR 和 Issue |
+
+版本采用 `v主版本.次版本.补丁`，依次用于不兼容变更、兼容新功能和修复。正式 Web 的系统监控显示构建时的 Git 提交和本地差异提示，另行核对后台是否已重启。无 Git 元数据时提示未核实。合并不会自动打标签或发布。
+
+需要恢复时，先核对上个稳定提交并运行恢复演练，再用 `git worktree add --detach <独立空目录> <已验证的提交>` 还原，按上文在新目录构建和隔离验收。确认数据格式兼容并保留本机配置、账本、预约和配对信息后，按当次授权切换程序。不要启动第二个巡检进程。
+
 先阅读 [开发约定](./AGENTS.md)。报告故障时请附复现步骤、预期行为、实际结果和脱敏诊断编号。涉及授权、数据或重试的修改请附失败场景测试。不要在 Issue、提交或截图中公开业务原文、凭据和个人资料。
 
 仓库目前未附开源许可证。
