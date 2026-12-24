@@ -17,6 +17,7 @@ from .rules import annotate_attention, is_loop_task, normalize_job, task_name
 from .storage import anomaly_transaction, operation_lock, housekeeping, read_json, read_ndjson, record_diagnostic, write_json, write_ndjson
 from .yingdao import OpenAPIError, SCREENSHOT_FIELDS, YingdaoClient, status_cn, without_image_links
 from .execution_history import retain_failure
+from .web_records import _failure_text
 from .terminal_sync import sync_terminal_states
 
 TERMINAL_LABELS = {"完成", "异常", "已停止"}
@@ -167,11 +168,21 @@ def _same_failure(reference, detail):
                 and all(not reference.get(k) or reference[k] == detail.get(k) for k in ("robotUuid", "robotClientUuid")))
 
 
-def _supplement_images(client, anomalies, rows, details, *, known=None, manual=False):
-    """Enrich only the matching failure. Never use picture evidence to reconcile status."""
-    plugin = getattr(client, "source", None) == "plugin"
-    if plugin and getattr(client, "mode", None) != "fallback":
+def _retain_summary(job, window, summary):
+    """Only fill an empty field for this attempt, including its frozen event."""
+    if not window or not summary or summary == "…" or job.get("executionIssue"):
         return
+    if status_cn(job.get("status")) == "异常" and _failure_window(job) == window and not _failure_text(job):
+        job["remark"] = summary
+    for event in job.get("failureEvents") or []:
+        if ((event.get("start"), event.get("end")) == window and not event.get("issue")
+                and not event.get("summary")):
+            event["summary"] = summary
+
+
+def _supplement_evidence(client, anomalies, rows, details, *, known=None, manual=False):
+    """Keep verified text and image independently. Neither changes the handling decision."""
+    plugin = getattr(client, "source", None) == "plugin"
     fresh = {}
     for detail in details:
         uid = detail.get("jobUuid")
@@ -179,9 +190,11 @@ def _supplement_images(client, anomalies, rows, details, *, known=None, manual=F
             continue
         previous = fresh.get(uid)
         # Some lists include the image even if the matching detail omits it.
-        if (previous and _screenshot_url(previous) and not _screenshot_url(detail)
-                and _same_failure(previous, detail)):
-            detail = {**detail, "screenshotUrl": _screenshot_url(previous)}
+        if previous and _same_failure(previous, detail):
+            if _screenshot_url(previous) and not _screenshot_url(detail):
+                detail = {**detail, "screenshotUrl": _screenshot_url(previous)}
+            if _failure_text(previous) and not _failure_text(detail):
+                detail = {**detail, "remark": _failure_text(previous)}
         fresh[uid] = detail
     if not fresh:
         return
@@ -201,23 +214,38 @@ def _supplement_images(client, anomalies, rows, details, *, known=None, manual=F
         original = record["job"]
         uid = original["jobUuid"]
         row, observed = jobs.get(uid), fresh.get(uid)
-        if (not row or not is_pending(record, include_unfocused=True) or original.get("executionIssue")
+        if (not row or original.get("executionIssue")
                 or status_cn(observed.get("status")) != "异常" or observed.get("executionIssue")):
             continue
-        if original.get("screenshotPath"):
+        window = _failure_window(observed)
+        events = row.get("failureEvents") or []
+        retry = len(events) > 1
+        event = events[-1] if events else {}
+        if event and (retry or window) and (event.get("start"), event.get("end")) != window:
             continue
-        elif not _same_failure(original, observed):
+        if not retry and not _same_failure(original, observed):
             # A fresh API detail can omit the start time or app identity. Only
             # the first discovery can use its own image without a second lookup.
             if (plugin or uid in known or not _screenshot_url(observed)
                     or any(observed.get(k) and original.get(k) and observed[k] != original[k]
                            for k in ("startTime", "endTime", "robotUuid", "robotClientUuid"))):
                 continue
+        has_image = bool(event.get("image") if retry else original.get("screenshotPath"))
+        summary = _failure_text(observed) or _failure_text({"remark": event.get("summary"), "jobUuid": uid})
+        if not retry:
+            summary = summary or _failure_text(original)
+        if summary and window:
+            _retain_summary(row, window, summary)
+            if not retry:
+                _retain_summary(original, window, summary)
+        if (has_image and summary) or not is_pending(record, include_unfocused=True):
+            continue
         detail, downloader = observed, client
         if plugin:
-            window = _failure_window(observed)
+            if getattr(client, "mode", None) != "fallback":
+                continue
             if not remaining or monotonic() >= deadline:
-                break
+                continue
             if not window or not (observed.get("robotUuid") or observed.get("robotClientUuid")):
                 continue
             previous = record.get("screenshotCheck") or {}
@@ -233,11 +261,24 @@ def _supplement_images(client, anomalies, rows, details, *, known=None, manual=F
             except Exception as exc:
                 check["error"] = type(exc).__name__
                 if api is None or (isinstance(exc, OpenAPIError) and (exc.auth or exc.limited or exc.expired)):
-                    break
+                    remaining = 0
                 continue
-            if not _same_failure(observed, detail):
+            if (not _same_failure(observed, detail)
+                    or (not retry and not _same_failure(original, detail))):
                 check["error"] = "identity_mismatch"
                 continue
+            # Capture the message before any image I/O. A missing or expired
+            # image must not discard the verified error returned alongside it.
+            if not summary:
+                summary = _failure_text(detail)
+                if summary:
+                    _retain_summary(row, window, summary)
+                    if not retry:
+                        _retain_summary(original, window, summary)
+                    if has_image:
+                        record.pop("screenshotCheck", None)
+        if has_image:
+            continue
         url = _screenshot_url(detail)
         if not url:
             continue
@@ -249,7 +290,8 @@ def _supplement_images(client, anomalies, rows, details, *, known=None, manual=F
         if path:
             original["screenshotPath"] = row["screenshotPath"] = path
             original.pop("screenshotError", None)
-            record.pop("screenshotCheck", None)
+            if summary:
+                record.pop("screenshotCheck", None)
 
 
 def _upsert_anomalies(rows: list[dict], previous: list[dict]) -> list[dict]:
@@ -405,7 +447,7 @@ def run_scan(force: bool = False, analyze_ai: bool = True) -> dict:
     queue = deepcopy(queue_snapshot)
     observations, recovery_stats = reconcile_pending(anomalies, fresh, read_json("retry_chains.json", {}), client, queue, batch_size=settings.get("recovery_batch_size", 50))
     rows = annotate_attention(_merge(rows, observations, details=True), settings.get("loop_error_threshold", 5), settings.get("loop_task_names", ()))
-    _supplement_images(client, anomalies, rows,
+    _supplement_evidence(client, anomalies, rows,
                        [*incoming, *tracked_observations, *discovered_details, *observations], known=known)
     write_json("run_records.json", rows)
     notices: list[dict] = [
@@ -489,10 +531,12 @@ def _sync_pending(console) -> dict:
             cached_jobs = read_json("run_records.json", [])
         raw_ids = {job["jobUuid"] for job in failures}
         merged_images = _merge([r for r in cached_jobs if r.get("jobUuid") in raw_ids], failures, details=True)
-        _supplement_images(client, anomalies, merged_images, failures, manual=True)
+        _supplement_evidence(client, anomalies, merged_images, failures, manual=True)
         enriched = {row["jobUuid"]: row for row in merged_images}
         for job in failures:
             row = enriched[job["jobUuid"]]
+            if _same_failure(job, row):
+                _retain_summary(job, _failure_window(job), _failure_text(row))
             for field in ("screenshotPath",):
                 if row.get(field):
                     job[field] = row[field]
