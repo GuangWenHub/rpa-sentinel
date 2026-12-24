@@ -14,7 +14,7 @@ import sqlite3
 from time import monotonic, time
 from uuid import UUID
 
-from . import storage
+from . import action_results, storage
 from .codex_ai import analyze
 from .config import load_settings
 from .recovery import is_pending
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS retry_targets (
 );
 CREATE INDEX IF NOT EXISTS upcoming ON actions(state, wake);
 CREATE INDEX IF NOT EXISTS by_execution ON actions(uid, state);
-"""
+""" + action_results.SCHEMA
 _CONFLICT = "原执行已变化，请刷新后再操作。"
 _UNKNOWN = "结果待核实，请查影刀执行记录。系统不会自动重发。"
 _BUSY = "正在巡检或处理其他请求，请稍后刷新再操作。"
@@ -336,17 +336,17 @@ def _submit(client, job, kind, ticket, payload):
     uid = job["jobUuid"]
     if kind == "stop":
         client._post("/oapi/dispatch/v2/job/stop", {"jobUuid": uid}, require_data=False)
-        return "已受理停止请求，请同步核对结果。"
+        return "已受理停止请求，请同步核对结果。", uid
     if kind == "again":
         data = client._post("/oapi/dispatch/v2/job/start", payload)["data"]
         new_id = data.get("jobUuid")
         if not isinstance(new_id, str) or not new_id or new_id == uid or len(new_id) > 200:
             raise RuntimeError()
-        return "已受理独立执行，执行 ID " + new_id
+        return "已受理独立执行，执行 ID " + new_id, new_id
     result = manual_retry(job, load_settings(), client=client)
     if result.get("accepted") is not True:
         raise RuntimeError()
-    return "已受理原异常重试，请同步核对结果。"
+    return "已受理原异常重试，请同步核对结果。", result.get("new_job_uuid") or uid
 
 
 def _analyze(uid, version):
@@ -425,18 +425,27 @@ def _dispatch(db, item, scheduled):
     # Never replay an in-flight request, including a process crash between
     # acceptance and saving the receipt. An HTTP timeout is not a rejection.
     try:
-        message = _submit(client, job, kind, ticket, payload)
+        sent = _now()
+        message, target = _submit(client, job, kind, ticket, payload)
     except OpenAPIError as exc:
         if exc.auth or exc.expired or exc.limited or (exc.code and 400 <= int(exc.code) < 500 and not exc.transient):
             return _set(db, ticket, "rejected", "影刀未受理，请核对授权和任务状态。")
         return _set(db, ticket, "unknown", _UNKNOWN)
     except Exception:
         return _set(db, ticket, "unknown", _UNKNOWN)
-    return _set(db, ticket, "accepted", message)
+    # Persist the receipt and binding atomically. The execution result must
+    # never replace the accepted disposition used by duplicate protection.
+    with db:
+        action_results.bind(db, ticket, target, sent, detail, _now())
+        db.execute("UPDATE actions SET state='accepted', note=?, wake=0 WHERE ticket=?", (message, ticket))
+    return {"state": "accepted", "message": message}
 
 
 class WebActions:
     """Writes are serialized across the patrol, sync, timers and browsers."""
+
+    def __init__(self):
+        self.results = action_results.Results()
 
     def handle(self, route, body):
         if route not in ("schedules", "cancel-schedule", "action", "schedule", "analyze") or not isinstance(body, dict):
@@ -448,7 +457,9 @@ class WebActions:
                     rows = db.execute("""SELECT ticket, uid, kind, name, machine, created, due, note,
                         CASE state WHEN 'sending' THEN 'unknown' ELSE state END AS state FROM actions
                         ORDER BY (state='waiting') DESC, created DESC LIMIT 150""")
-                    return {"items": [dict(row) for row in rows]}
+                    items = [dict(row) for row in rows]
+                    self.results.read(db, items, body.get("refresh") is True, YingdaoClient, _now())
+                    return {"items": items}
             if body.get("confirmed") is not True:
                 raise Rejected("请确认本次操作。")
             with storage.operation_lock("execution_sync") as ready:
