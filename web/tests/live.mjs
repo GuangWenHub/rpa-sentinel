@@ -185,6 +185,35 @@ try {
   const record = loc('[data-execution=a1]')
   await record.waitFor()
   await shot('errors')
+  // Visibility alone does not prove that a native modal receives pointer input.
+  const viewer = loc('dialog[open]:has(> section > .live-zoom)')
+  const detailDialog = loc('dialog[open]:has(> section > .live-detail)')
+  const assertFront = async () => {
+    await viewer.locator('img').waitFor()
+    assert.equal(await loc('dialog[open]').count(), 2)
+    assert.ok(await viewer.evaluate((el) => el.contains(document.activeElement)))
+    assert.ok(
+      await viewer.evaluate((el) => el.contains(document.elementFromPoint(innerWidth / 2, innerHeight / 2))),
+      'The enlarged screenshot must be above execution details',
+    )
+  }
+  const direct = record.getByTitle('查看异常截图')
+  for (const [width, height] of [[1908, 918], [1475, 724], [1154, 724], [390, 724]]) {
+    await page.setViewportSize({ width, height })
+    const from = events.length
+    await direct.click()
+    await assertFront()
+    if (width === 1908 || width === 1154) await viewer.getByTitle('关闭').click()
+    else await page.keyboard.press('Escape')
+    await viewer.waitFor({ state: 'detached' })
+    await detailDialog.locator('img').first().waitFor()
+    assert.ok(await detailDialog.evaluate((el) => el.contains(document.activeElement)))
+    assert.equal(events.slice(from).filter((e) => e.endpoint === 'screenshot').length, 1)
+    await page.keyboard.press('Escape')
+    await detailDialog.waitFor({ state: 'detached' })
+    assert.ok(await direct.evaluate((el) => el === document.activeElement))
+  }
+  await page.setViewportSize({ width: 1154, height: 724 })
   await record.getByText('已解决', { exact: true }).click()
   await loc('.live-muted .badge').waitFor()
   await page.keyboard.press('Control+z')
@@ -193,7 +222,7 @@ try {
   await loc('.live-detail img').waitFor()
   assert.deepEqual(events.findLast((e) => e.endpoint === 'screenshot').body, { id: 'a1' })
   await loc('.live-detail img').click()
-  await loc('.live-zoom img').waitFor()
+  await assertFront()
   await page.keyboard.press('Escape')
   await loc('.live-zoom').waitFor({ state: 'hidden' })
   assert.ok((await loc('dialog[open]').innerText()).includes('定位导出'))
