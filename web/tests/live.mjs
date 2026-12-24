@@ -75,6 +75,7 @@ const state = {
   memory: 27,
   cpu: 0.2,
 }
+let scheduleRows = []
 const events = [],
   problems = []
 try {
@@ -139,6 +140,8 @@ try {
         })
       case 'desktop':
         return send({ opened: true })
+      case 'schedules':
+        return send({ items: scheduleRows })
       case 'schedule':
         return send({ state: 'waiting', message: '已添加' })
       case 'scan':
@@ -196,6 +199,41 @@ try {
   await record.getByText('异常重试').click()
   await btn('取消').click()
   assert.ok(!events.some((x) => x.endpoint === 'action'))
+  const scheduleCount = events.filter((e) => ['action', 'schedule'].includes(e.endpoint)).length
+  const created = Date.now() - 120000
+  const executionItem = (ticket, status, active = false) => ({
+    ticket,
+    uid: row.id,
+    kind: 'idle',
+    name: row.name,
+    machine: row.robot,
+    state: 'accepted',
+    created,
+    due: created,
+    note: '请同步核对结果',
+    execution: { status, active, sent: created, start: created + 1000, end: active ? 0 : created + 62000 },
+  })
+  scheduleRows = [executionItem('newer', '运行中', true), executionItem('older', '运行失败')]
+  await btn('定时管理').click()
+  const cards = loc('dialog[open] .schedule-item')
+  await cards.first().getByText('运行中', { exact: true }).waitFor()
+  assert.equal(await cards.getByText('已受理', { exact: true }).count(), 2)
+  assert.ok((await cards.last().innerText()).includes('运行失败'))
+  assert.ok(!(await cards.last().innerText()).includes('请同步核对结果'))
+  for (const width of [1475, 1154, 960, 390]) {
+    await page.setViewportSize({ width, height: 724 })
+    assert.ok(await cards.first().evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+  }
+  await page.setViewportSize({ width: 1154, height: 724 })
+  scheduleRows[0] = executionItem('newer', '运行成功')
+  await btn('刷新运行状态').click()
+  await cards.first().getByText('运行成功', { exact: true }).waitFor()
+  assert.ok((await cards.first().innerText()).includes('耗时 1 分 1 秒'))
+  assert.ok((await cards.last().innerText()).includes('运行失败'))
+  assert.ok(events.some((e) => e.endpoint === 'schedules' && e.body.refresh))
+  assert.equal(events.filter((e) => ['action', 'schedule'].includes(e.endpoint)).length, scheduleCount)
+  await page.keyboard.press('Escape')
+  scheduleRows = []
   await record.getByText('定时', { exact: true }).click()
   await btn('定时重试').click()
   await page.getByLabel('延迟分钟', { exact: true }).fill('20')
