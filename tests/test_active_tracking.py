@@ -42,6 +42,122 @@ class ActiveTrackingTests(unittest.TestCase):
     def scan(self):
         return monitor.run_scan(force=True, analyze_ai=False)
 
+    def test_missing_first_picture_is_backfilled_once_on_manual_sync(self):
+        first = {**job(status="error"), "endTime": "2026-10-18 07:45:00"}
+        self.client.list_jobs.return_value = [first]
+        self.client.query_job.side_effect = [first, dict(first, screenshotUrl="test://late"),
+                                             dict(first, screenshotUrl="test://renewed")]
+        self.scan()
+        record, = storage.read_ndjson("anomalies.ndjson")
+        record.update(aiState="done", analysis={"summary": "first decision"})
+        storage.write_ndjson("anomalies.ndjson", [record])
+        self.client.download_screenshot.return_value = "local-image"
+        with patch.object(monitor, "analyze") as analyze:
+            for _ in range(2):
+                self.assertTrue(monitor.sync_pending()["ok"])
+            analyze.assert_not_called()
+        self.client.download_screenshot.assert_called_once_with("test://late", "old-run")
+        updated, = storage.read_ndjson("anomalies.ndjson")
+        self.assertEqual(updated["job"]["screenshotPath"], "local-image")
+        self.assertEqual(updated["analysis"], record["analysis"])
+        self.assertEqual(updated["handlingStatus"], "pending")
+        self.assertNotIn("test://", str(storage.read_json("run_records.json", [])) + str(updated))
+        self.client.retry_job.assert_not_called()
+
+    def test_plugin_image_lookup_uses_only_verified_fallback_and_respects_cooldown(self):
+        first = dict(job(status="error"), robotClientUuid="machine", endTime="2026-10-18 07:45:00")
+        record = {"job": dict(first)}
+        client = Mock(source="plugin", mode="plugin")
+        api = client.api_factory.return_value
+        def supplement(**options):
+            monitor._supplement_images(client, [record], [first.copy()], [first], **options)
+        supplement()
+        client.api_factory.assert_not_called()
+        client.mode = "fallback"
+        api.query_job.side_effect = TimeoutError("private link")
+        supplement()
+        supplement()
+        api.query_job.assert_called_once_with("old-run")
+        self.assertNotIn("private link", str(record))
+        api.query_job.side_effect = None
+        valid = dict(first, screenshotUrl="test://image")
+        for changes in ({"jobUuid": "different"}, {"status": "finish"}, {"robotUuid": "other"},
+                        {"startTime": None}, {"endTime": "2026-10-18 07:45:01"}, {"robotClientUuid": "wrong"}):
+            api.query_job.return_value = {**valid, **changes}
+            supplement(manual=True)
+        api.download_screenshot.assert_not_called()
+        api.query_job.return_value = valid
+        api.download_screenshot.return_value = "local-image"
+        supplement(manual=True)
+        supplement(manual=True)
+        api.download_screenshot.assert_called_once_with("test://image", "old-run")
+        self.assertEqual(record, {"job": dict(first, screenshotPath="local-image")})
+        client.query_job.assert_not_called()
+
+    def test_supplement_ignores_handled_issues_and_limits_extra_requests(self):
+        rows = [dict(job(str(i), "error"), endTime="2026-10-18 07:45:00") for i in range(16)]
+        records = [{"job": dict(row)} for row in rows]
+        records[0]["resolved"] = True
+        records[1]["handlingStatus"] = "ignored"
+        records[2]["job"]["executionIssue"] = "subtask_not_executed"
+        client = Mock(source="plugin", mode="fallback")
+        api = client.api_factory.return_value
+        api.query_job.side_effect = lambda uid: rows[int(uid)]
+        monitor._supplement_images(client, records, rows, rows, known={str(i) for i in range(15)})
+        calls = [call.args[0] for call in api.query_job.call_args_list]
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(calls[0], "15")
+        self.assertFalse({"0", "1", "2"}.intersection(calls))
+        api.download_screenshot.assert_not_called()
+
+        api.query_job.reset_mock()
+        monitor._supplement_images(client, records, rows, rows, manual=True)
+        self.assertEqual({c.args[0] for c in api.query_job.call_args_list[:3]}, {"12", "13", "14"})
+
+    def test_list_image_survives_missing_link_in_same_detail_but_not_changed_attempt(self):
+        first = dict(job(status="error"), endTime="2026-10-18 07:45:00")
+        record = {"job": first.copy()}
+        row = dict(first, screenshotPath="old-run.png")
+        client = Mock(source="key")
+        client.download_screenshot.return_value = "local-image"
+        latest = dict(first, endTime="2026-10-18 07:50:00")
+        signed = dict(first, screenshotUrl="test://only-list")
+        monitor._supplement_images(client, [record], [row], [signed, latest])
+        client.download_screenshot.assert_not_called()
+        monitor._supplement_images(client, [record], [row], [signed, first])
+        client.download_screenshot.assert_called_once_with("test://only-list", "old-run")
+        self.assertEqual(record["job"]["screenshotPath"], "local-image")
+
+    def test_signed_download_rejects_redirect_bad_image_oversize_and_unsafe_paths(self):
+        from rpa_monitor import yingdao
+        folder = Path(self.directory.name) / "screenshots"
+        folder.mkdir()
+        client = object.__new__(yingdao.YingdaoClient)
+        url = "https://sample.oss-cn-hangzhou.aliyuncs.com/asset?demo=private"
+        with patch.object(yingdao, "SCREENSHOT_DIR", folder), patch.object(yingdao, "urlopen") as fetch:
+            for link, uid in (("https://example.invalid/asset", "run"), (url, "../other"),
+                              (url.replace("https:", "http:"), "run"), (url.replace("sample.", "user@sample."), "run")):
+                with self.assertRaises(ValueError):
+                    client.download_screenshot(link, uid)
+            fetch.assert_not_called()
+            response = fetch.return_value.__enter__.return_value
+            response.getcode.return_value = 200
+            raw = b"\x89PNG\r\n\x1a\ndemoIEND\xaeB\x60\x82"
+            response.read.return_value = raw
+            path = Path(client.download_screenshot(url, "run"))
+            self.assertEqual(path.read_bytes(), raw)
+            response.read.assert_called_once_with(yingdao.MAX_IMAGE_BYTES + 1)
+            self.assertFalse(fetch.call_args.args[0].has_header("Authorization"))
+            for code, payload in ((302, raw), (200, b"<html>"), (200, raw[:-1]),
+                                  (200, raw + b"x" * yingdao.MAX_IMAGE_BYTES + raw)):
+                response.getcode.return_value = code
+                response.read.return_value = payload
+                with self.assertRaises(ValueError) as error:
+                    client.download_screenshot(url, "run")
+                self.assertNotIn("private", str(error.exception))
+                self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(list(folder.iterdir()), [path])
+
     def test_scan_uses_configured_loop_threshold(self):
         rows = [job(str(i), "error") for i in range(3)]
         task = "每日0-8点-2h/次_示例_测试组_申请确认"
