@@ -35,6 +35,8 @@ import { LiveStats } from './LiveStats'
 import { RecordList, useQuery, Dialog, type Row, type Filter } from './LiveRecords'
 import './live.css'
 
+declare const __SENTINEL_BUILD__: string
+
 type Alert = { at: string; name: string; id: string; text: string }
 type Status = {
   next: string
@@ -298,6 +300,7 @@ function Health({ state, restart, go }: { state: Status; restart: () => void; go
         <div>
           <h1>系统监控</h1>
           <p>本机服务进程实时采样 · 不含浏览器、模型或子进程</p>
+          <p title="当前页面构建时的源码版本，后台进程可能尚未重启">Web 构建 · {__SENTINEL_BUILD__}</p>
         </div>
         <button className="btn" title="检查后台任务后重启本机服务" onClick={restart}>
           <RefreshCw size={15} />

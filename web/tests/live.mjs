@@ -1,6 +1,7 @@
 // Regression tests for the production entry. Network and all commands are intercepted.
 import { chromium } from 'playwright-core'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { readFileSync, existsSync } from 'node:fs'
 const html = readFileSync(new URL('../dist/live/index.html', import.meta.url), 'utf8').replace(
   "connect-src 'none'",
@@ -671,6 +672,15 @@ try {
   assert.ok(events.filter((x) => x.endpoint === 'plans').length >= 2)
   assert.equal(events.filter((x) => x.endpoint === 'desktop' || x.endpoint === 'plan-command').length, 0)
   await nav('系统监控')
+  const buildLabel = await loc('main p[title*="构建时"]').innerText()
+  assert.match(buildLabel, /^Web 构建 · (?:(?:开发版|v\d+\.\d+\.\d+) · [a-f0-9]{12}(?: · 有本地改动)?|源码包 · 未核实提交)$/)
+  if (existsSync(new URL('../../.git', import.meta.url))) {
+    const commit = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: new URL('../../', import.meta.url), encoding: 'utf8', windowsHide: true,
+    }).trim()
+    assert.ok(buildLabel.includes(commit.slice(0, 12)), '构建版本应与当前检出的提交一致')
+  }
+  assert.ok(!demo.includes('当前页面构建时的源码版本'))
   assert.ok((await loc('main').innerText()).includes('27 MiB'))
   await loc('.res-values').filter({ hasText: '40.0 MiB' }).waitFor()
   assert.ok((await loc('.res-grid').innerText()).includes('24.0 MiB'))

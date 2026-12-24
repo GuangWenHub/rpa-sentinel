@@ -38,6 +38,8 @@ jobs:
         run: |
           Set-TimeZone -Id 'China Standard Time'
           if ((Get-TimeZone).Id -ne 'China Standard Time') { throw 'Wrong test time zone' }
+      - name: Verify source recovery against the tested commit
+        run: python -B -I -S scripts/delivery.py rehearse HEAD
       - name: Verify isolation
         run: python -B -I -S tests/run_isolated.py --check
       - name: Run isolated regression tests
