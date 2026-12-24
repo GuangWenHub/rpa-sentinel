@@ -339,12 +339,12 @@ export function RecordList({
     visible(0) ? '114px' : '',
     visible(2) ? (runs ? '96px' : 'minmax(160px,1.4fr)') : '',
     visible(3) ? '92px' : '',
-    compact ? '64px' : runs ? '268px' : recycle ? '112px' : '242px',
+    compact ? '64px' : runs ? '268px' : recycle ? '112px' : '270px',
   ].join(' ')
   const style = {
     gridTemplateColumns: cols,
     minWidth:
-      (compact ? 675 : runs ? 450 : 420) +
+      (compact ? 675 : runs ? 450 : recycle ? 420 : 484) +
       (visible(0) ? 114 : 0) +
       (visible(2) ? (runs ? 96 : 160) : 0) +
       (visible(3) ? 92 : 0),
@@ -549,6 +549,14 @@ export function RecordList({
                 onClick={() => action('retry', r)}
               >
                 重试
+              </button>
+              <button
+                disabled={blocked || !canRetry}
+                title="定时重试（默认空闲后重试）"
+                aria-label="定时重试"
+                onClick={() => action('timedRetry', r)}
+              >
+                <Timer size={15} />
               </button>
               <button
                 disabled={r.loop || !r.live}
