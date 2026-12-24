@@ -12,7 +12,7 @@ from .config import load_settings
 from .execution_history import retain_failure
 from .rules import normalize_job, is_loop_task, task_name
 from .storage import anomaly_transaction, operation_lock, read_json, record_diagnostic, write_json
-from .yingdao import YingdaoClient, status_cn
+from .yingdao import YingdaoClient, status_cn, without_image_links
 
 BATCH_SIZE = 50
 TIME_BUDGET_SECONDS = 20
@@ -62,6 +62,7 @@ def merge_current(original, detail, checked_at):
         "pending": result["statusCn"] not in ("完成", "异常", "已停止"),
         "state": "terminal" if result["statusCn"] in ("完成", "异常", "已停止") else "watching",
         "lastCheckedAt": checked_at}
+    without_image_links(result)
     return normalize_job(result)
 
 

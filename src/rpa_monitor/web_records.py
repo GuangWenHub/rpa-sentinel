@@ -242,7 +242,9 @@ def _failure_text(job):
                 continue
             text = text[prefix.end():].strip()
         if text:
-            return _display(text, 650)
+            safe = _display(text, 650)
+            if safe and safe != "…":
+                return safe
     return ""
 
 
