@@ -254,6 +254,17 @@ class LiveActionTests(unittest.TestCase):
             self.web.handle("action", self.body())
         self.assertFalse(self.client.mock_calls)
 
+    def test_ambiguous_ai_retry_blocks_single_and_selected_actions(self):
+        self.record["autoRetry"] = {"submission": "unknown"}
+        self.save()
+        with self.assertRaisesRegex(ValueError, "待核实"):
+            self.web.handle("action", self.body())
+        for kind in ("idle", "retry"):
+            result = self.web.handle("schedule", {**self.body(kind), "batchEpoch": 1})
+            self.assertEqual(result["state"], "skipped")
+        self.assertFalse(self.client.mock_calls)
+        self.assertFalse(self.history())
+
     def test_live_revision_matches_table_view(self):
         table = WebRecords()
         for view in ("runs", "errors"):

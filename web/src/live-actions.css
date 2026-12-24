@@ -1,3 +1,51 @@
+.popup.live-batch:has(.scheduled-panel) {
+  width: min(680px, 95vw);
+}
+.live-batch .actions {
+  flex-wrap: wrap;
+}
+.live-batch .schedule-kinds {
+  flex-wrap: wrap;
+}
+.live-batch .schedule-kinds button {
+  min-width: 104px;
+}
+.batch-items {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.batch-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  padding: 12px 14px;
+  align-items: center;
+}
+.batch-item + .batch-item {
+  border-top: 1px solid var(--line);
+}
+.batch-item small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+}
+.batch-item > span {
+  background: var(--tint);
+  color: var(--blue);
+  padding: 4px 8px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+.batch-item [data-result='已跳过'],
+.batch-item [data-result='未执行'] {
+  background: var(--soft);
+  color: var(--muted);
+}
+.batch-item [data-result='待核实'],
+.batch-item [data-result='未受理'] {
+  color: var(--red);
+}
 .live-actions .la-result {
   display: grid;
   gap: 8px;

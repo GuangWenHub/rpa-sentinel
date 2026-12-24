@@ -179,6 +179,9 @@ def _local(uid, version, kind, scheduled=False):
     if kind in ("retry", "idle"):
         if not record or not is_pending(record, include_unfocused=True):
             raise Rejected("异常已处理、已回收或不在异常账本中。")
+        auto_retry = record.get("autoRetry")
+        if isinstance(auto_retry, dict) and auto_retry.get("submission") == "unknown":
+            raise Rejected("AI 自动重试结果待核实，请先同步并核对影刀记录。")
         latest = record.get("latestExecution") or {}
         if latest and (latest.get("jobUuid") != uid or status_cn(latest.get("status")) != "异常"):
             raise Rejected("发现其他重试或执行状态已变化。")
@@ -477,7 +480,11 @@ class WebActions:
                                 raise Rejected("该计划已触发或已撤销。")
                         return {"message": "已撤销定时操作。"}
                     return self._create(db, ticket, body, route == "schedule")
-        except Rejected:
+        except Rejected as exc:
+            if "batchEpoch" in body and route in ("action", "schedule", "analyze"):
+                # Only confirmed pre-dispatch refusals are safe to skip and continue.
+                return {"state": "blocked" if str(exc) == _BUSY or route == "analyze" else "skipped",
+                        "message": str(exc)}
             raise
         except Exception:
             raise ValueError("无法确认操作结果，请刷新记录并检查本机存储，勿重复提交。") from None

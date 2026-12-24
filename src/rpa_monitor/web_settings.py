@@ -10,8 +10,9 @@ import re
 import secrets
 import threading
 
-from . import ai_backend, config, rules, statistics, storage
+from . import ai_backend, codex_ai, config, rules, statistics, storage
 from .web_records import iter_executions
+from .web_connection import connection_mode, plugin_version
 
 _PAGES = ("运行看板", "异常管理", "执行记录", "运行统计", "计划超时建议", "巡检设置", "系统监控", "机器人状态")
 _LIMITS = {
@@ -22,7 +23,7 @@ _FLAGS = {"read_roster", "ai_auto_retry", "block_if_same_task_running", "block_h
           "block_if_evidence_insufficient", "require_recent_success"}
 _LISTS = {"loop_task_names", "retry_blacklist", "retry_block_keywords"}
 _FIELDS = _FLAGS | _LISTS | set(_LIMITS) | {
-    "start_time", "end_time", "ai_backend", "ai_api_base_url", "ai_api_model", "codex_model", "web_start_page",
+    "start_time", "end_time", "ai_backend", "ai_api_base_url", "ai_api_model", "codex_model", "web_start_page", "yingdao_connection",
 }
 _SIGNER = secrets.token_bytes(32)
 _ORIGIN = "https://api.yingdao.com"
@@ -41,6 +42,7 @@ def _names(value):
 def _validate(values):
     if not isinstance(values, dict) or set(values) != _FIELDS:
         raise ValueError("设置字段有变化，请重新加载")
+    connection_mode(values)
     if values["web_start_page"] not in _PAGES or values["ai_backend"] not in ("cli", "api"):
         raise ValueError("启动页或 AI 后端无效")
     if any(type(values[k]) is not bool for k in _FLAGS):
@@ -70,6 +72,7 @@ def load_saved_settings():
             raise ValueError("原设置文件异常，请检查后再保存") from None
     data = config.load_settings()
     data.setdefault("web_start_page", _PAGES[0])
+    connection_mode(data)
     for field in _LISTS:
         _names(data[field])
     if any(type(data[k]) is not bool for k in _FLAGS) or any(
@@ -130,7 +133,9 @@ class WebSettings:
     """Use the existing config, AI and statistics modules as the sources of truth."""
 
     def __init__(self):
+        self.detect_plugin = None
         self._reports = threading.Lock()
+        self._init = threading.Lock()
         self._catalog = None
         self._tasks = []
         self._catalog_lock = threading.Lock()
@@ -212,13 +217,14 @@ class WebSettings:
             raise ValueError("日期范围无效，单次最多查询 3661 天")
         selected = _names(body.get("selected", []))
         with self._reports:
-            result = statistics.report(start.isoformat(), end.isoformat(), selected)
+            result = statistics.report(start.isoformat(), end.isoformat(), selected, with_samples=True)
         safe = {k: result[k] for k in (
             "summary", "today", "start", "end", "trends", "availableRpas", "rules",
             "excludedLoops", "excludedAdvanced", "incompleteChainRecords", "invalidDates",
             "coverageStart", "coverageEnd", "selectedRpas",
         )}
         safe["revision"] = _version(result["rules"])
+        safe["detailId"] = result.get("detailId", "")
         for field in ("rankings", "failureDetails"):
             safe[field] = {}
             for order, rows in result[field].items():
@@ -232,6 +238,28 @@ class WebSettings:
         if not isinstance(body, dict):
             raise ValueError("请求格式无效")
         try:
+            if route == "init-ai":
+                if set(body) != {"confirmed"} or body["confirmed"] is not True:
+                    raise ValueError("请先确认初始化本地分析会话")
+                if not self._init.acquire(blocking=False):
+                    raise ValueError("正在初始化本地分析会话")
+                try:
+                    if load_saved_settings()["ai_backend"] != "cli":
+                        raise ValueError("仅本地 CLI 模式可初始化会话")
+                    try:
+                        result = codex_ai.initialize_analysis_session()
+                    except ai_backend.AIUnavailable:
+                        # The CLI diagnostic may contain its command output.
+                        raise ValueError("初始化未完成，请检查本机 Codex CLI、登录状态、模型和额度。") from None
+                    if result.get("ok") is not True or result.get("schemaValidated") is not True:
+                        raise ValueError("初始化未通过验证，请检查本地 Codex 模型。")
+                    return {"message": "已初始化本机 Codex 分析会话，后续分析将使用新会话。"}
+                finally:
+                    self._init.release()
+            if route == "plugin-version":
+                if body:
+                    raise ValueError("插件检测不接受自定义参数")
+                return (self.detect_plugin or plugin_version)()
             if route == "settings":
                 return self._snapshot()
             if route == "save-settings":

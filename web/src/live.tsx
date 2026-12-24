@@ -20,17 +20,19 @@ import {
   Sun,
   Timer,
   UserRound,
-  ArrowUpRight,
 } from 'lucide-react'
 import './style.css'
 import './alerts.css'
 import { pageNames, day, clock, type Scope, type Run } from './data'
-import { postLocal as api, localConnected, useFeishu, focusJob } from './localClient'
+import { postLocal as api, localConnected, useFeishu, focusJob, focusPage } from './localClient'
+import { LivePlans } from './LivePlans'
+import { hydrate, pref, savePref, useLoading, type Bootstrap } from './viewCache'
 import { Overview } from './Overview'
 import LiveRobots from './LiveRobots'
+import { ResourceHistory } from './ResourceHistory'
 import { LiveSettings } from './LiveSettings'
 import { LiveStats } from './LiveStats'
-import { RecordList, useQuery, Dialog, type Row, type Filter, type Shared, type Tools } from './LiveRecords'
+import { RecordList, useQuery, Dialog, type Row, type Filter } from './LiveRecords'
 import './live.css'
 
 type Alert = { at: string; name: string; id: string; text: string }
@@ -48,27 +50,31 @@ type Status = {
   problem: string
   actionProblem: string
   serial: number
+  scanSerial: number
   landing: string
   backend: string
   automatic: boolean
+  sampleAt: number
+  resourceProblem: string
   memory: number | null
   cpu: number | null
   seconds: number
   events: Alert[]
+  connection: 'plugin' | 'fallback' | 'key'
+  lastSource: string
+  lastSourceAt?: number
+  activeSource?: string
+  plugin?: {
+    state: 'unknown' | 'online' | 'offline' | 'unavailable'
+    checking: boolean
+    version?: string
+    patrol?: boolean
+    checkedAt?: string
+  }
+  local?: Bootstrap
+  epoch?: number
 }
 type Snapshot = { rows: Row[]; pending: number; retries: Row[] }
-type Plan = {
-  name: string
-  enabled: boolean
-  field: string
-  current: number | null
-  samples: number
-  formula: number | null
-  ai: number | null
-  note: string
-  draft: string
-  source: string
-}
 const nav = pageNames.map(
   (name, i) =>
     [
@@ -84,109 +90,183 @@ const stamp = (time: string) => {
   return Number.isFinite(at) ? day(at).slice(5) + ' ' + clock(at).slice(0, 5) : ''
 }
 
-function Plans({ revision, openDesktop, refresh }: Shared) {
-  const { data, pending, error } = useQuery<{ rows: Plan[] }>('plans', {}, revision)
-  const [query, set] = useState(''),
-    [enabled, toggle] = useState(true),
-    [kind, choose] = useState('')
-  const rows = (data?.rows || []).filter(
-    (r) =>
-      r.enabled === enabled &&
-      (r.name + r.field).toLowerCase().includes(query.trim().toLowerCase()) &&
-      (!kind || (kind === 'ready' ? r.formula || r.ai : !r.formula && !r.ai)),
-  )
-  const label = (n: number | null) => (n === 0 ? '不限制' : n ? n + ' 分钟' : '—')
+const sourceLabels: Record<string, string> = {
+  plugin: '插件',
+  key: 'API',
+  fallback: '备用 API',
+  connecting: '连接插件中',
+}
+const modeLabels = { plugin: '仅插件', key: '仅 API', fallback: '插件优先，API 备用' }
+function connectionInfo(state: Status, offline = false) {
+  const plugin = state.plugin
+  const online = !offline && plugin?.state === 'online'
+  const text = offline
+    ? '插件状态未知'
+    : online
+      ? plugin.patrol
+        ? '插件已连接'
+        : '插件已连 · 未授权'
+      : plugin?.state === 'offline'
+        ? '插件未连接'
+        : plugin?.state === 'unavailable'
+          ? '插件待核对'
+          : plugin?.checking
+            ? '插件检测中'
+            : '插件待检测'
+  const mode = modeLabels[state.connection] || '模式待确认'
+  const current = !offline && sourceLabels[state.activeSource || '']
+  const previous = sourceLabels[state.lastSource]
+  const fallbackExpected =
+    !offline &&
+    state.connection === 'fallback' &&
+    ((online && !plugin.patrol) || plugin?.state === 'offline' || plugin?.state === 'unavailable')
+  const reading = current
+    ? '本轮 ' + current
+    : previous
+      ? '上次 ' + previous
+      : offline
+        ? '暂无读数'
+        : fallbackExpected
+          ? state.configured
+            ? '预计备用 API'
+            : 'API 未配置'
+          : state.connection === 'fallback'
+            ? '插件优先'
+            : mode
+  const checked = !offline && plugin?.checkedAt ? stamp(plugin.checkedAt) : ''
+  const last = previous
+    ? previous + (state.lastSourceAt ? ' · ' + day(state.lastSourceAt) + ' ' + clock(state.lastSourceAt) : '')
+    : '暂无成功读取'
+  return {
+    online,
+    text,
+    mode,
+    current,
+    reading,
+    checked,
+    last,
+    tone: offline
+      ? 'unknown'
+      : online
+        ? plugin.patrol
+          ? 'ready'
+          : 'limited'
+        : plugin?.state === 'offline' || plugin?.state === 'unavailable'
+          ? 'missing'
+          : 'unknown',
+  }
+}
+
+function LinkDetails({
+  state,
+  offline,
+  poll,
+  settings,
+  close,
+}: {
+  state: Status
+  offline: boolean
+  poll: () => Promise<void>
+  settings: () => void
+  close: () => void
+}) {
+  const link = connectionInfo(state, offline)
+  const [waiting, wait] = useState(false)
+  const [failure, report] = useState('')
+  const check = async () => {
+    if (waiting) return
+    wait(true)
+    report('')
+    try {
+      await api('plugin-version')
+    } catch (e) {
+      report((e as Error).message)
+    } finally {
+      await poll()
+      wait(false)
+    }
+  }
   return (
-    <div className="page">
-      <div className="heading">
-        <div>
-          <h1>计划超时建议</h1>
-          <p>本机复核草稿 · 在计划工具中连接插件、继续分析、修改和撤回</p>
-        </div>
-        <div className="actions">
-          <button className="btn" title="重新读取已保存的建议" onClick={refresh}>
-            <RefreshCw size={15} />
-            刷新草稿
-          </button>
-          <button
-            className="btn primary"
-            title="打开本机计划工具，提交前需重新读取计划并确认预览"
-            onClick={() => openDesktop('plans')}
-          >
-            打开计划工具 <ArrowUpRight size={16} />
-          </button>
-        </div>
-      </div>
-      <section className="card live-data">
-        <div className="views">
-          {['已启用普通计划', '已停用普通计划'].map((name, i) => (
-            <button
-              key={name}
-              title={'仅展示' + name}
-              aria-pressed={enabled === !i}
-              onClick={() => toggle(!i)}
-            >
-              {name}
-            </button>
-          ))}
-        </div>
-        <div className="live-filters">
-          <label className="finder">
-            <Search size={15} />
-            <input
-              aria-label="搜索计划或应用"
-              type="search"
-              placeholder="搜索计划或应用"
-              value={query}
-              onChange={(e) => set(e.target.value)}
-            />
-          </label>
-          <select title="筛选建议的完成情况" value={kind} onChange={(e) => choose(e.target.value)}>
-            <option value="">全部结果</option>
-            <option value="ready">已有建议</option>
-            <option value="other">未生成或无法建议</option>
-          </select>
-          <small>{rows.length} 个字段</small>
-        </div>
-        <div className="live-scroll">
-          <div className="live-grid live-head live-pl">
-            <span>计划 / 应用字段</span>
-            <span>当前</span>
-            <span>样本</span>
-            <span>公式</span>
-            <span>AI 建议</span>
-            <span>拟写值 / 来源</span>
-            <span>核对结果</span>
+    <Dialog title="影刀连接状态" close={close}>
+      <div className="dialogtext yd-detail">
+        <dl>
+          <div>
+            <dt>配套插件</dt>
+            <dd>
+              {link.text}
+              {link.online && ' · v' + state.plugin?.version}
+            </dd>
           </div>
-          {rows.map((r, i) => (
-            <div className="live-grid live-entry live-pl" key={i}>
-              <div className="live-name">
-                <b title={r.name}>{r.name}</b>
-                <small title={r.field}>{r.field}</small>
-              </div>
-              <span>{label(r.current)}</span>
-              <span>{r.samples}</span>
-              <span>{label(r.formula)}</span>
-              <span>{label(r.ai)}</span>
-              <span>
-                {r.draft || '—'} {r.source}
-              </span>
-              <span title={r.note}>{r.note || '待核对'}</span>
-            </div>
-          ))}
-          {!rows.length && (
-            <div className="live-empty">
-              {pending ? '读取中…' : error || '当前范围没有已保存的草稿。可打开计划工具读取计划。'}
-            </div>
-          )}
-        </div>
-      </section>
-    </div>
+          <div>
+            <dt>读取巡检历史</dt>
+            <dd>{link.online ? (state.plugin?.patrol ? '已允许' : '未开启') : '待确认'}</dd>
+          </div>
+          <div>
+            <dt>最近检测</dt>
+            <dd>
+              {offline
+                ? '本机服务已断开'
+                : waiting || state.plugin?.checking
+                  ? '正在检测…'
+                  : link.checked || '暂无结果'}
+            </dd>
+          </div>
+          <div>
+            <dt>巡检模式</dt>
+            <dd>{link.mode}</dd>
+          </div>
+          <div>
+            <dt>当前读取</dt>
+            <dd>{offline ? '待确认' : link.current || (state.job ? '尚未确认来源' : '当前无巡检或同步')}</dd>
+          </div>
+          <div>
+            <dt>上次成功读取</dt>
+            <dd>{link.last}</dd>
+          </div>
+          <div>
+            <dt>影刀 API</dt>
+            <dd>{state.configured ? '已配置凭据' : '未配置凭据'}</dd>
+          </div>
+        </dl>
+        {link.online && !state.plugin?.patrol && (
+          <p>插件已连接。要通过插件读取记录，请在插件中勾选「允许读取巡检历史」。</p>
+        )}
+        <p>来源仅指巡检和异常同步。检测只核对插件版本和读取开关，影刀登录及 API 是否可用以实际读取为准。</p>
+        {failure && <p role="alert">{failure}</p>}
+      </div>
+      <footer className="actions">
+        <button
+          className="btn"
+          title="只检测配套插件，无需读取影刀业务数据"
+          disabled={
+            waiting ||
+            offline ||
+            (!!state.activeSource && ['plugin', 'connecting'].includes(state.activeSource))
+          }
+          onClick={check}
+        >
+          <RefreshCw size={14} />
+          {waiting ? '检测中…' : '重新检测'}
+        </button>
+        <button className="btn primary" title="查看三种影刀连接方式" onClick={settings}>
+          影刀连接设置
+        </button>
+      </footer>
+    </Dialog>
   )
 }
 
 function Health({ state, restart, go }: { state: Status; restart: () => void; go: (n: number) => void }) {
   const rows = [
+    [
+      '巡检来源',
+      { plugin: '插件实时连接', key: '仅使用影刀 API Key', fallback: '插件优先 · API Key 备用' }[
+        state.connection
+      ] || '待检测',
+      5,
+    ],
+    ['配套插件', connectionInfo(state).text, 5],
+    ['最近一次读取', connectionInfo(state).last, 5],
     ['影刀 OpenAPI', state.configured ? '凭据已配置，实际连接以巡检结果为准' : '需要配置 Access Key', 5],
     [
       '定时巡检',
@@ -226,7 +306,7 @@ function Health({ state, restart, go }: { state: Status; restart: () => void; go
       </div>
       <div className="metrics">
         {[
-          ['工作集内存', state.memory != null ? state.memory + ' MB' : '—'],
+          ['工作集内存', state.memory != null ? state.memory + ' MiB' : '—'],
           ['CPU 占用', state.cpu != null ? state.cpu + '%' : '采样中'],
           ['运行时长', Math.floor(state.seconds / 60) + ' 分钟'],
           ['最近巡检', stamp(state.last) || '暂无记录'],
@@ -237,6 +317,7 @@ function Health({ state, restart, go }: { state: Status; restart: () => void; go
           </div>
         ))}
       </div>
+      <ResourceHistory stamp={state.sampleAt} problem={state.resourceProblem} />
       <section className="card live-health">
         <h2>组件与配置</h2>
         {rows.map(([k, v, n]) => (
@@ -273,6 +354,13 @@ function Console() {
     ticket = useRef(0),
     active = useRef(false)
   const feishu = useFeishu()
+  const progress = useLoading()
+  const restore = useRef(feishu.restore)
+  useEffect(() => {
+    const error = () => tell('显示偏好未能保存到本机，请检查文件权限或磁盘空间。')
+    window.addEventListener('sentinel-pref-failed', error)
+    return () => window.removeEventListener('sentinel-pref-failed', error)
+  }, [])
   const revision = version + (state?.serial || 0)
   const notify = useCallback((s: string) => tell(s), [])
   const go = useCallback((n: number, v: Filter = {}, settings = '') => {
@@ -288,10 +376,20 @@ function Console() {
   const poll = useCallback(async () => {
     const mine = ++ticket.current
     try {
-      const s = await api<Status>('status')
+      const s = await api<Status>('status', {
+        checkPlugin: !document.hidden,
+        ...(!prev.current ? { includeViews: true } : {}),
+      })
       if (mine !== ticket.current) return
       if (!prev.current) {
+        hydrate(s.local, (name, value) => api('ui-pref', { name, value }))
+        delete s.local
+        restore.current()
+        theme(pref('dark', false))
+        collapse(window.innerWidth > 820 && pref('mini', false))
+        setScope(pref('scope', noScope))
         if (focusJob) go(1, { view: '全部异常', date: '全部日期', id: focusJob })
+        else if (focusPage) select({ plans: 4, settings: 5, stats: 3, monitor: 6, robots: 7 }[focusPage] ?? 0)
         else
           select(
             Math.max(
@@ -299,13 +397,19 @@ function Console() {
               pageNames.findIndex((n) => n === s.landing),
             ),
           )
-        count(s.events.length)
+        count(s.events.filter((v) => v.at > pref('lastRead', '')).length)
       } else {
         const earlier = prev.current
-        if (s.serial !== earlier.serial) notify(s.problem || s.message || '记录已刷新')
+        if (s.epoch !== earlier.epoch) {
+          const data = await api<Bootstrap>('bootstrap')
+          if (mine !== ticket.current) return
+          hydrate(data, (name, value) => api('ui-pref', { name, value }))
+          restore.current()
+        }
+        if (s.scanSerial !== earlier.scanSerial) notify(s.problem || s.message || '记录已刷新')
         if (s.events[0] && earlier.events[0]?.at !== s.events[0].at) {
           banner(s.events[0])
-          count(s.events.length)
+          count(s.events.filter((v) => v.at > pref('lastRead', '')).length)
         }
         if (day(Date.now()) !== day(lastPoll.current)) update((v) => v + 1)
       }
@@ -328,7 +432,8 @@ function Console() {
       closed = false
     const loop = async () => {
       if (!document.hidden) await poll()
-      if (!closed) timer = window.setTimeout(loop, prev.current?.job ? 2400 : 12000)
+      if (!closed)
+        timer = window.setTimeout(loop, prev.current?.job || prev.current?.plugin?.checking ? 2400 : 12000)
     }
     const visible = () => {
       if (!document.hidden) refresh()
@@ -372,8 +477,7 @@ function Console() {
     dialog('')
     try {
       await api(route, body)
-      if (route === 'desktop') notify('正在打开本机工具')
-      else if (route === 'restart') notify('已申请重启，完成后将重新打开控制台')
+      if (route === 'restart') notify('已申请重启，完成后将重新打开控制台')
       else await poll()
     } catch (e) {
       notify((e as Error).message)
@@ -382,11 +486,11 @@ function Console() {
       setSending(false)
     }
   }
-  const openDesktop = (key: Tools) => void request('desktop', { key })
-  const shared = { api, refresh, revision, notify, openDesktop }
+  const shared = { api, refresh, revision, notify, openPlans: () => go(4) }
   const paths = nav[page]
   const job = state?.job || ''
   const dataset = home.data
+  const canRead = state?.connection === 'plugin' || state?.connection === 'fallback' || !!state?.configured
   const current = dataset?.pending || 0
   const now = lastPoll.current
   const openEvent = (event: Alert) => go(1, { id: event.id, date: '全部日期', view: '全部异常' })
@@ -408,6 +512,7 @@ function Console() {
         </section>
       </div>
     )
+  const link = connectionInfo(state, !!error)
   return (
     <div className={'shell live' + (dark ? ' dark' : '') + (small ? ' mini' : '')}>
       <aside>
@@ -462,7 +567,7 @@ function Console() {
                       ? '巡检进行中'
                       : state.paused
                         ? '巡检已暂停'
-                        : state.configured
+                        : canRead
                           ? '自动巡检中'
                           : '等待配置影刀'}
               </strong>
@@ -504,7 +609,14 @@ function Console() {
       </aside>
       <div className="desktop">
         <header className="top">
-          <button className="icon-btn" title="展开或收起导航" onClick={() => collapse(!small)}>
+          <button
+            className="icon-btn"
+            title="展开或收起导航"
+            onClick={() => {
+              collapse(!small)
+              if (window.innerWidth > 820) savePref('mini', !small)
+            }}
+          >
             <PanelLeft size={18} />
           </button>
           <div className="crumb">
@@ -525,21 +637,39 @@ function Console() {
             <kbd>Ctrl K</kbd>
           </button>
           <button
-            className="demo live-badge"
+            className="yd-status"
+            data-tone={link.tone}
+            title={'影刀连接 · ' + link.mode + '。上次成功读取 ' + link.last + '。点击查看插件版本和连接详情'}
+            aria-label={'影刀连接状态，' + link.text + '，' + link.reading}
+            onClick={() => dialog('connection')}
+          >
+            <span>{link.text}</span>
+            <span>{link.reading}</span>
+          </button>
+          <button
+            className={'demo live-badge' + (error ? ' is-down' : '')}
             title="正在使用本机真实记录，点击查看服务状态"
             onClick={() => go(6)}
           >
             <i />
             {error ? '已断开' : '本机正式版'}
           </button>
-          <button className="icon-btn" title={dark ? '浅色模式' : '深色模式'} onClick={() => theme(!dark)}>
+          <button
+            className="icon-btn"
+            title={dark ? '浅色模式' : '深色模式'}
+            onClick={() => {
+              theme(!dark)
+              savePref('dark', !dark)
+            }}
+          >
             {dark ? <Sun size={17} /> : <Moon size={17} />}
           </button>
           <button
             className="icon-btn notice"
-            title="查看本次启动以来的异常提醒"
+            title="查看最近 100 条本机异常提醒"
             onClick={() => {
               dialog('events')
+              if (state.events.length) savePref('lastRead', state.events[0].at)
               count(0)
               banner(undefined)
             }}
@@ -554,8 +684,23 @@ function Console() {
               feishu.data?.name?.slice(0, 1) || <UserRound size={16} />
             )}
           </button>
+          {progress && (
+            <div
+              className="view-progress"
+              role="progressbar"
+              aria-label="正在刷新页面数据"
+              title="正在刷新，完成后更新页面"
+            >
+              <i />
+            </div>
+          )}
         </header>
         <main ref={main}>
+          {page === 0 && home.error && dataset && (
+            <div className="connection-bar" role="alert">
+              运行看板刷新失败，保留上次数据 · {home.error}
+            </div>
+          )}
           {error ? (
             <div className="connection-bar" role="alert">
               连接中断，现有数据可能已过期。
@@ -573,15 +718,25 @@ function Console() {
             dataset ? (
               <Overview
                 scope={scope}
-                setScope={setScope}
-                live={{ now, last: stamp(state.last) }}
+                setScope={(value) => {
+                  setScope(value)
+                  savePref('scope', value)
+                }}
+                live={{
+                  now,
+                  last: stamp(state.last),
+                }}
+                trend={{
+                  days: pref('trendDays', [0, 1, 2, 3, 4, 5, 6]),
+                  choose: (ids) => savePref('trendDays', ids),
+                }}
                 runs={dataset.rows}
                 errors={dataset.rows.filter(
                   (r) => r.hasIssue && r.time >= new Date(now).setHours(0, 0, 0, 0) && r.mark !== '回收站',
                 )}
                 mark={(r) => (r as Row).mark}
                 activeRetries={dataset.retries}
-                canRun={!error && state.configured}
+                canRun={!error && canRead}
                 busy={!!job || sending}
                 scanned={false}
                 go={(n, v) => go(n, { ...v, scope })}
@@ -603,6 +758,7 @@ function Console() {
             <RecordList
               {...shared}
               key={uiEpoch}
+              epoch={state.epoch ?? 0}
               initial={filter}
               runs={page === 2}
               job={job}
@@ -611,17 +767,26 @@ function Console() {
           ) : page === 7 ? (
             <LiveRobots />
           ) : page === 3 ? (
-            <LiveStats {...shared} />
+            <LiveStats {...shared} locate={(id) => go(2, { id, date: '全部日期' })} />
           ) : page === 5 ? (
             <LiveSettings {...shared} section={section} feishu={feishu} />
           ) : page === 4 ? (
-            <Plans {...shared} />
+            <LivePlans notify={notify} />
           ) : (
             <Health state={state} restart={() => dialog('restart')} go={go} />
           )}
         </main>
       </div>
-      {modal && (
+      {modal === 'connection' && (
+        <LinkDetails
+          state={state}
+          offline={!!error}
+          poll={poll}
+          close={() => dialog('')}
+          settings={() => go(5, {}, '影刀连接')}
+        />
+      )}
+      {modal && modal !== 'connection' && (
         <Dialog
           title={modal === 'search' ? '快速查找' : modal === 'events' ? '异常提醒' : '重启本机服务'}
           close={() => dialog('')}
@@ -665,11 +830,13 @@ function Console() {
                     onClick={() => openEvent(v)}
                   >
                     <b>{v.name}</b>
-                    <small>{v.text}</small>
+                    <small>
+                      {stamp(v.at)} · {v.text}
+                    </small>
                   </button>
                 ))
               ) : (
-                '本次启动以来暂无提醒。'
+                '暂无本机异常提醒。'
               )
             ) : (
               '重启后将打开新页面。请先保存当前编辑内容。'

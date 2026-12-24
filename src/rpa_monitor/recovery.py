@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from .config import recovery_batch_size
+from .failure_timeline import add, observation
 
 SUCCESS_STATUSES = {"finish", "finished", "success", "completed"}
 
@@ -112,6 +113,13 @@ def reconcile_console_retries(anomalies, chains, lookup, client):
     observations = []
     stats = {"state": state, "eligible": len(pending), "linked": len(links), "resolved": 0,
              "queryFailed": 0}
+    # Local evidence does not depend on the latest child being readable.
+    verified = getattr(lookup, "verified_children", None)
+    if isinstance(verified, dict):
+        for uid, children in verified.items():
+            for child, failure in children.items():
+                events = pending[uid].setdefault("consoleRetries", {}).setdefault(child, [])
+                add(events, failure)
     for uid, evidence in links.items():
         record = pending[uid]
         retry_id = evidence["jobUuid"]
@@ -123,9 +131,15 @@ def reconcile_console_retries(anomalies, chains, lookup, client):
         except Exception:
             stats["queryFailed"] += 1
             continue
+        checked_at = datetime.now().astimezone().isoformat()
+        # Preserve verified child IDs even if the latest retry failed. These
+        # display-only facts must never authorize a retry or change handling.
+        related = record.setdefault("consoleRetries", {})
+        failures = related.setdefault(retry_id, [])
+        add(failures, observation(job, checked_at))
+        observations.append(job)
         if str(job["status"]).lower() not in SUCCESS_STATUSES or not job.get("endTime"):
             continue
-        checked_at = datetime.now().astimezone().isoformat()
         record.update({
             "handlingStatus": "resolved", "resolved": True, "handlingUpdatedAt": checked_at,
             "lastRecoveryCheckAt": checked_at, "recoveryCheckState": "checked",
@@ -135,7 +149,6 @@ def reconcile_console_retries(anomalies, chains, lookup, client):
                            "completedAt": job["endTime"], "confirmedAt": checked_at, "retryEvidence": evidence},
         })
         stats["resolved"] += 1
-        observations.append(job)
     return observations, stats
 
 

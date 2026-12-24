@@ -24,10 +24,11 @@ button:disabled { opacity:.55; cursor:wait }
 <button id="test" title="只读检查一条计划，不写入影刀，不传递业务数据给桌面">测试连接</button></section>
 <section>
 <label title="哨兵读取计划或历史时自动接入，关闭后不再响应自动请求"><input type="checkbox" id="automatic">自动连接与断线恢复</label>
+<label title="只允许本机已配对的哨兵读取执行状态、时间、名称与脱敏摘要"><input type="checkbox" id="patrol">允许读取巡检历史</label>
 <label title="仅在影刀官方登录表单已自动填充时尝试点击登录，遇验证暂停"><input type="checkbox" id="login">用浏览器自动填充恢复登录</label>
 <small>密码由浏览器管理。遇到验证码、二次验证或需要选择账号时，请在影刀页面完成验证。</small>
 </section>
-<small>自动连接仅供计划与历史读取。看板同步、写入和撤回需单独手动授权。</small>
+<small>自动连接仅限只读。巡检需另勾选允许读取。跨执行 ID 核对、计划写入和撤回需手动授权。</small>
 <button id="manual" title="请先在哨兵发起手动连接，然后在影刀控制台页操作。授权仅驻留本机内存">手动授权给哨兵</button>
 </main>
 <script src="popup.js"></script>

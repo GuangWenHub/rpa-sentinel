@@ -101,8 +101,9 @@ async function readPlan(id, name, cacheSession, authOnly, renewing = false) {
   return result;
 }
 
-async function bridge(path, data = {}) {
-  const response = await fetch(bridgeOrigin + path, {
+async function bridge(path, data = {}, patrol = false) {
+  const origin = patrol ? "http://127.0.0.1:38440" : bridgeOrigin;
+  const response = await fetch(origin + path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),

@@ -8,45 +8,23 @@ import threading
 import time
 from datetime import datetime
 
-from . import config, monitor, storage, timeout_cache
+from . import config, monitor, resources, storage, web_views, web_plans, statistics
 from .loop_handling import ignore_loop_anomalies
 from .scheduling import calculate_next_due
-from .web_records import _display
+from .web_connection import ConnectionStatus
+from .web_records import SelectionChanged, _display
 from .web_settings import load_saved_settings
 
-READS = {"overview", "records", "screenshot", "mark"}
-OPTIONS = {"settings", "save-settings", "test-ai", "stats", "stats-rules", "clear-stats"}
+READS = {"overview", "records", "timeline", "screenshot", "mark", "batch-mark"}
+OPTIONS = {"settings", "save-settings", "test-ai", "stats", "stats-rules", "clear-stats", "plugin-version", "init-ai"}
 ACTIONS = {"action", "schedule", "schedules", "cancel-schedule", "analyze"}
-ROUTES = READS | OPTIONS | ACTIONS | {
-    "status", "pause", "scan", "sync", "plans", "desktop", "preview-loops", "ignore-loops", "restart"
+ROUTES = READS | OPTIONS | ACTIONS | web_plans.ROUTES | web_views.ROUTES | {
+    "status", "resource-history", "pause", "scan", "sync", "bootstrap", "stats-detail", "preview-loops", "ignore-loops", "restart"
 }
 
 
 def _clean(value):
     return _display(value, 220)
-
-
-def _minutes(value):
-    return value if type(value) is int and value > 0 else None
-
-
-def plans():
-    """Return a projection of the last verified account's draft, never a write payload."""
-    rows = []
-    for plan in timeout_cache.read_review().values():
-        for field in plan["fields"]:
-            suggestion = field.get("suggestion") or {}
-            value = field.get("current")
-            rows.append({
-                "name": _clean(plan["name"]), "enabled": plan["enabled"] is True,
-                "field": _clean(field["name"]),
-                "current": None if not value else _minutes(value["minutes"]) if value["enabled"] else 0,
-                "formula": _minutes(suggestion.get("value")), "ai": _minutes(field.get("ai_value")),
-                "samples": len(suggestion.get("samples", [])),
-                "note": _clean(field.get("ai_note") or field.get("note") or suggestion.get("reason")),
-                "draft": _clean(field.get("text")), "source": _clean(field.get("source")),
-            })
-    return {"rows": rows}
 
 
 def _rss():
@@ -65,23 +43,37 @@ def _rss():
 
 
 class Service:
-    def __init__(self, records, settings, actions, deliver, open_tool, restart):
+    def __init__(self, records, settings, actions, deliver, restart):
         self.records, self.settings, self.actions = records, settings, actions
-        self.deliver, self.open_tool, self.restart = deliver, open_tool, restart
+        self.deliver, self.restart = deliver, restart
+        self.views = web_views.LocalViews()
+        self.plans = web_plans.WebPlans()
+        self.link = ConnectionStatus()
+        self.settings.detect_plugin = self.link.detect
+        self.last_source, self.source_at = self.views.last_read()
         self.lock = threading.RLock()
         self.started = time.monotonic()
         self.cpu_sample = (self.started, time.process_time())
         self.cpu = None
+        self.resources = resources.Sampler()
         self.job = ""
-        self.serial = 0
+        self.serial = self.scan_serial = 0
         self.message = ""
         self.problem = ""
         self.action_problem = ""
         self.closing = threading.Event()
         self.wake = threading.Event()
-        self.events = []
+        self.events = self.views.events()
         self.dispatched = threading.Lock()
         self.reload()
+
+    def busy(self):
+        return bool(self.job or self.plans.busy or self.plans.writing)
+
+    def shutdown(self):
+        self.link.shutdown()
+        self.plans.shutdown()
+        statistics.forget_samples()
 
     def reload(self):
         with self.lock:
@@ -106,7 +98,7 @@ class Service:
         except FileNotFoundError:
             return 0
 
-    def status(self):
+    def status(self, *, check_plugin=False):
         with self.lock:
             if self._stamp() != self.stamp:
                 self.reload()
@@ -119,13 +111,16 @@ class Service:
             return {
                 "next": self.due.strftime("%Y-%m-%d %H:%M") if self.due else "",
                 "last": str(last.get("lastScanAt", ""))[:25],
-                "events": self.events[:16], "serial": self.serial, "job": self.job, "message": self.message,
-                "problem": self.config_problem or self.problem, "actionProblem": self.action_problem,
+                "events": self.events[:100], "serial": self.serial, "scanSerial": self.scan_serial, "job": self.job, "message": self.message,
+                **self.link.snapshot(check_plugin), "lastSourceAt": int(self.source_at * 1000),
+                "connection": self.prefs.get("yingdao_connection", "fallback"), "lastSource": self.last_source,
+                "epoch": self.views.epoch, "problem": self.config_problem or self.problem or self.views.problem, "actionProblem": self.action_problem,
                 "paused": bool(self.prefs.get("paused")), "roster": bool(self.prefs["read_roster"]),
                 "frequency": self.prefs["frequency_minutes"], "start": self.prefs["start_time"],
                 "end": self.prefs["end_time"], "landing": self.prefs.get("web_start_page", "运行看板"),
                 "backend": self.prefs["ai_backend"], "automatic": bool(self.prefs.get("ai_auto_retry")),
                 "configured": all(config.env(k) for k in ("YINGDAO_ACCESS_KEY_ID", "YINGDAO_ACCESS_KEY_SECRET")),
+                "sampleAt": self.resources.stamp, "resourceProblem": self.resources.problem,
                 "memory": _rss(), "cpu": self.cpu, "seconds": int(now - self.started),
             }
 
@@ -146,13 +141,18 @@ class Service:
         failed, message = "", ""
         try:
             if mode == "sync":
-                result = monitor.sync_pending()
+                console = self.plans.manual_console()
+                result = monitor.sync_pending(console=console, link=self.link)
                 message = f"同步完成，已解决 {result.get('recoverySync', {}).get('resolved', 0)} 条"
                 if result.get("terminalSync", {}).get("ok") is False:
                     failed = "异常已同步，部分终态未完成复核"
             else:
-                result = monitor.run_scan(force=mode == "scan")
+                result = monitor.run_scan(force=mode == "scan", link=self.link)
                 message = f"巡检完成，读取 {result.get('fetched', 0)} 条执行记录"
+            source = result.get("connectionSource")
+            if result.get("ok") and not result.get("skipped") and source in ("key", "fallback", "plugin"):
+                with self.lock:
+                    self.last_source, self.source_at = self.views.last_read(source)
             if result.get("skipped"):
                 message = "已跳过本轮"
                 if not result.get("ok"):
@@ -167,7 +167,7 @@ class Service:
                 try:
                     events = self.deliver(result["notifications"]) or []
                     if events:
-                        self.events = (events + self.events)[:16]
+                        self.events = self.views.events(events)
                 except Exception as error:
                     storage.record_diagnostic("web:alerts", error)
                     failed = failed or "巡检完成，通知发送失败"
@@ -179,6 +179,7 @@ class Service:
                 self.job = ""
                 self.message, self.problem = message, failed
                 self.serial += 1
+                self.scan_serial += 1
                 self.reload()
 
     def patrol(self):
@@ -194,6 +195,12 @@ class Service:
                         self.start("scheduled")
             except Exception as exc:
                 self.problem = "巡检调度失败 · " + storage.record_diagnostic("web:timer", exc)
+            # A platform counter can fail before a sample reaches SQLite.
+            # Monitoring the service must never terminate the patrol scheduler.
+            try:
+                self.resources.tick(self.views.scope, _rss)
+            except Exception:
+                self.resources.problem = "资源计数器读取失败，巡检继续运行。"
             self.wake.wait(2)
 
     def dispatch(self):
@@ -214,17 +221,56 @@ class Service:
     def handle(self, route, body):
         if self.closing.is_set() or route not in ROUTES:
             raise ValueError("操作不可用")
-        if route in READS:
-            return self.records.handle(route, body)
-        if route in OPTIONS:
-            result = self.settings.handle(route, body)
+        if route in ("action", "schedule", "analyze", "batch-mark") and "batchEpoch" in body:
+            if type(body["batchEpoch"]) is not int or body["batchEpoch"] != self.views.epoch:
+                return {"state": "blocked", "message": "连接或本机缓存已变更，请重新选择记录。"}
+        if route == "resource-history":
+            return resources.history(self.views.scope, body.get("hours"))
+        if route == "bootstrap":
+            return self.views.bootstrap()
+        if route in web_views.ROUTES:
+            return self.views.handle(route, body)
+        if route in web_plans.ROUTES:
+            return self.plans.handle(route, body)
+        if route == "stats-detail":
+            return statistics.details(body)
+        if route in READS or route in OPTIONS:
+            epoch = self.views.epoch
             if route == "save-settings":
+                with self.plans.lock:
+                    if self.busy():
+                        raise ValueError("正在巡检或处理计划，请完成后再保存设置")
+                    # A pending review belongs to the account that produced it.
+                    if self.plans.save_due and not self.plans.persist_review():
+                        raise ValueError("计划草稿保存失败，请检查数据目录后再切换设置。")
+                    result = self.settings.handle(route, body)
+                    if isinstance(result, dict) and result.get("values", {}).get("yingdao_connection") == "key":
+                        self.plans.clear_session()
+                    self.views.refresh_scope()
+                    if self.views.epoch != epoch:
+                        self.plans.shutdown()
+                        self.plans = web_plans.WebPlans()
+                        self.events = self.views.events()
+                        self.last_source, self.source_at = self.views.last_read()
+                        statistics.forget_samples()
                 self.reload()
+            else:
+                delegate = self.records if route in READS else self.settings
+                try:
+                    result = delegate.handle(route, body)
+                except SelectionChanged:
+                    if route != "batch-mark":
+                        raise
+                    return {"state": "blocked", "message": "勾选的记录已变化，本批未写入。请重新核对。"}
+                self.views.remember(route, body, result, epoch)
             return result
         if route in ACTIONS:
             return self.actions.handle(route, body)
         if route == "status":
-            return self.status()
+            result = self.status(check_plugin=body.get("checkPlugin") is True)
+            if body.get("includeViews") is True:
+                result["local"] = self.views.bootstrap()
+            return result
         if route == "pause":
             if type(body.get("paused")) is not bool:
                 raise ValueError("暂停状态无效")
@@ -236,20 +282,15 @@ class Service:
             return self.status()
         if route in ("scan", "sync"):
             return self.start(route)
-        if route == "plans":
-            return plans()
         if route == "preview-loops":
             return ignore_loop_anomalies()
         if route == "ignore-loops":
             if not body.get("revision"):
                 raise ValueError("请先预览本次批量操作")
             return ignore_loop_anomalies(body["revision"])
-        if route == "desktop" and body.get("key") in ("plans", "settings", "stats", "monitor"):
-            self.open_tool(body["key"])
-            return {"opened": True}
         if route == "restart" and body.get("confirm") is True:
-            if self.job:
-                raise ValueError("请等待巡检或同步结束")
+            if self.busy():
+                raise ValueError("请等待巡检、同步或计划处理结束")
             self.restart()
             return {"restarting": True}
         raise ValueError("操作不可用")

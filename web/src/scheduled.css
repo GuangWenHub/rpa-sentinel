@@ -78,10 +78,15 @@
   font-size: 14px;
   font-weight: 550;
 }
-.schedule-kinds button[aria-pressed='true'],
-.schedule-kinds button:hover {
+.schedule-kinds button[aria-pressed='true'] {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: var(--card);
+  transition: none;
+}
+.schedule-kinds button[aria-pressed='false']:hover {
   background: var(--tint);
-  border-color: color-mix(in srgb, var(--blue) 52%, var(--line));
+  border-color: var(--line);
   color: var(--blue);
 }
 .schedule-clock,
@@ -131,6 +136,8 @@
   color: var(--blue);
 }
 .schedule-days button[aria-pressed='true'] {
+  transition: none;
+  font-weight: 650;
   color: var(--blue);
   background: var(--card);
   box-shadow: 0 1px 4px #14265817;

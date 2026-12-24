@@ -16,6 +16,7 @@ ENV_FILE = AUTOMATION_DIR / ".env"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 
 DEFAULT_SETTINGS = {
+    "yingdao_connection": "fallback",
     "ai_backend": "cli", "ai_api_base_url": "", "ai_api_model": "",
     "loop_error_threshold": 5, "loop_task_names": [],
     "read_roster": True, "start_time": "08:00", "end_time": "17:30", "frequency_minutes": 10, "recovery_batch_size": 50,
@@ -87,6 +88,10 @@ def load_settings() -> dict:
 
 def save_settings(value: dict, *, api_key: str | None = None) -> None:
     ensure_layout(); merged = dict(DEFAULT_SETTINGS); merged.update(value)
+    if "yingdao_connection" not in value:
+        merged["yingdao_connection"] = load_settings()["yingdao_connection"]
+    if merged["yingdao_connection"] not in ("key", "plugin", "fallback"):
+        raise ValueError("请选择有效的影刀连接方式")
     model = merged.pop("codex_model", None)
     merged.pop("codex_models", None)
     if merged["ai_backend"] not in ("cli", "api"):

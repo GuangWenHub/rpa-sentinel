@@ -2,7 +2,7 @@ const home = "https://console.yingdao.com/home";
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const decode = value => Uint8Array.from(atob(value), c => c.charCodeAt(0));
 let busy = false, loginPending = false, timer;
-const preferences = () => chrome.storage.local.get({automatic:false, login:false});
+const preferences = () => chrome.storage.local.get({automatic:false, login:false, patrol:false});
 
 async function indicate(note, badge="") {
   const state = await chrome.storage.session.get("note");
@@ -12,9 +12,9 @@ async function indicate(note, badge="") {
   await chrome.action.setTitle({title:"哨兵计划查看 · " + note});
 }
 
-async function signedJob() {
+async function signedJob(patrol = false) {
   const challenge = crypto.randomUUID();
-  const envelope = await bridge("/read-next", {challenge});
+  const envelope = await bridge("/read-next", {challenge}, patrol);
   if (!envelope.message) return null;
   const response = await fetch(chrome.runtime.getURL("desktop.pub"), {cache:"no-store"});
   const key = await crypto.subtle.importKey("raw",decode((await response.text()).trim()),
@@ -22,7 +22,7 @@ async function signedJob() {
   if (!await crypto.subtle.verify({name:"ECDSA", hash:"SHA-256"},key,decode(envelope.signature),
       new TextEncoder().encode(envelope.message))) throw Error("pair");
   const task = JSON.parse(envelope.message);
-  if (task.challenge !== challenge || (task.channel || "plans") !== "plans") throw Error("pair");
+  if (task.challenge !== challenge || (task.channel || "plans") !== (patrol ? "patrol" : "plans")) throw Error("pair");
   return task;
 }
 
@@ -167,25 +167,67 @@ async function pump() {
     if ((await preferences()).automatic) timer=setTimeout(pump,delay);
   }
 }
+// Independent endpoint. No patrol read or login is started by the version probe.
+let patrolBusy = false, patrolTimer;
+async function patrolPump() {
+  if (patrolBusy || !(await preferences()).automatic) return;
+  patrolBusy = true;
+  let delay = 7500;
+  try {
+    const task = await signedJob(true);
+    if (!task) { delay = 450; return; }
+    const {id,owner} = task;
+    const prefs = await preferences();
+    if (!prefs.automatic) return;
+    const connected = async () => (await bridge("/read-active",{id,owner},true)).ok;
+    const active = async () => {
+      const current = await preferences();
+      return current.automatic && current.patrol && await connected();
+    };
+    let result;
+    if (task.path === "sentinel.version") {
+      result = {code:"200",version:chrome.runtime.getManifest().version,patrol:prefs.patrol === true};
+    } else {
+      const allowed = ["/api/dispatch/v3/scene/inst/page","/api/dispatch/v2/scene/inst/job/routine/view"];
+      if (!allowed.includes(task.path)) return;
+      result = await perform(task,active);
+      if (!await active()) result = {code:"paused"};
+    }
+    if (await connected()) {
+      await bridge("/read-result",{id,owner,result},true);
+      if (task.path !== "sentinel.version") await showResult(result);
+    }
+    delay = 10;
+  } catch (e) {
+    if (e.message === "pair") await indicate("哨兵配对不匹配，已拒绝巡检","!");
+  } finally {
+    patrolBusy = false;
+    clearTimeout(patrolTimer);
+    if ((await preferences()).automatic) patrolTimer = setTimeout(patrolPump, delay);
+  }
+}
+
 async function start() {
   if ((await preferences()).automatic) {
     if (!(await chrome.storage.session.get("note")).note) await indicate("已开启 · 等待哨兵读取");
     if (!await chrome.alarms.get("read")) await chrome.alarms.create("read",{periodInMinutes:0.5});
     pump();
+    patrolPump();
   } else {
+    clearTimeout(patrolTimer);
     clearTimeout(timer);
     await chrome.alarms.clear("read");
     await indicate("已暂停自动连接");
   }
 }
-chrome.alarms.onAlarm.addListener(a => { if (a.name === "read") pump(); });
+chrome.alarms.onAlarm.addListener(a => { if (a.name === "read") { pump(); patrolPump(); } });
 chrome.runtime.onStartup.addListener(start);
 chrome.runtime.onInstalled.addListener(start);
 chrome.runtime.onMessage.addListener((msg,sender,respond)=>{
   if (sender.url !== chrome.runtime.getURL("popup.html") || sender.id !== chrome.runtime.id) return;
   (async()=>{
     if (msg.type === "configure") {
-      await chrome.storage.local.set({automatic:msg.automatic === true, login:msg.automatic === true && msg.login === true});
+      await chrome.storage.local.set({automatic:msg.automatic === true, patrol:msg.automatic === true && msg.patrol === true, login:msg.automatic === true && msg.login === true});
       if (msg.automatic) await indicate("已开启 · 等待哨兵读取");
       await start();
     } else if (msg.type === "test") {

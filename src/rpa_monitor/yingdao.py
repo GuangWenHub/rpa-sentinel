@@ -46,7 +46,7 @@ def status_cn(value) -> str:
 class OpenAPIError(RuntimeError):
     """Keep only a numeric code and a safe description of the failure."""
 
-    def __init__(self, code, message="", retry_after=None, *, transient=False, auth=False):
+    def __init__(self, code, message="", retry_after=None, *, transient=False, auth=False, timed_out=False):
         code = str(code)
         self.code = code if re.fullmatch(r"-?[0-9]{1,12}", code) else None
         self.expired = not auth and (self.code == "401" or bool(re.search(
@@ -61,6 +61,8 @@ class OpenAPIError(RuntimeError):
             reason = "OpenAPI 请求限流"
         elif self.expired:
             reason = "OpenAPI 令牌失效"
+        elif timed_out:
+            reason = "OpenAPI 请求超时，暂时不可用"
         elif self.transient:
             reason = "OpenAPI 网络或服务暂时不可用"
         elif auth:
@@ -84,7 +86,7 @@ def _request_json(req: Request, timeout: int, *, auth=False) -> dict:
     except (URLError, TimeoutError, ConnectionError, IncompleteRead) as exc:
         reason = exc.reason if isinstance(exc, URLError) else exc
         transient = isinstance(reason, (TimeoutError, ConnectionError, IncompleteRead))
-        raise OpenAPIError(None, transient=transient, auth=auth) from None
+        raise OpenAPIError(None, transient=transient, auth=auth, timed_out=isinstance(reason, TimeoutError)) from None
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise RuntimeError("OpenAPI 响应格式异常") from None
     if not isinstance(result, dict):
@@ -159,6 +161,7 @@ class YingdaoClient:
     def list_jobs(self, begin: str, end: str, full: bool = True, size: int = 100, *,
                   before_request=None, rate_wait=None) -> list[dict]:
         from .execution_history import retain_failure
+        from .failure_timeline import preserve
         cursor, by_id, seen_cursors = "", {}, set()
         self.last_list_pages = 0
         while True:
@@ -172,7 +175,11 @@ class YingdaoClient:
                     raise RuntimeError("影刀分页记录缺少执行 ID 或状态，本轮查询未完成")
                 job = dict(raw)
                 job["statusCn"] = status_cn(job.get("status"))
-                evidence = retain_failure(by_id.get(str(job["jobUuid"]), {}), job)
+                previous = by_id.get(str(job["jobUuid"]), {})
+                job.pop("failureEvents", None)
+                if previous:
+                    preserve(previous, job, job)
+                evidence = retain_failure(previous, job)
                 if evidence: job["firstFailure"] = evidence
                 by_id[str(job["jobUuid"])] = normalize_job(job)
             if not full or not data["hasData"]:

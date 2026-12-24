@@ -49,7 +49,7 @@ function versionParts(value: string) {
   return values.some((n) => n > 0) ? values : undefined
 }
 
-function compareVersion(value: unknown, source: '手动输入' | '所选文件'): VersionResult {
+function compareVersion(value: unknown, source: '手动输入' | '所选文件' | '已连接插件'): VersionResult {
   const local = typeof value === 'string' && versionParts(value)
   const bundled = versionParts(pluginVersion)
   if (!bundled) return { state: 'error', text: '随附版本格式无效，无法比较。' }
@@ -64,12 +64,36 @@ function compareVersion(value: unknown, source: '手动输入' | '所选文件')
   return { state: 'match', text: prefix + '与随附版本一致。' }
 }
 
-export function PluginTools() {
+export function PluginTools({ detect }: { detect?: () => Promise<{ version: string; patrol: boolean }> }) {
+  const [pending, wait] = useState(false)
   const [version, setVersion] = useState('')
+  const [connected, setConnected] = useState('')
   const [result, setResult] = useState<VersionResult>({ text: '未检查' })
   const [downloadError, setDownloadError] = useState(false)
   const picker = useRef<HTMLInputElement>(null)
   const sequence = useRef(0)
+  async function probe() {
+    if (!detect || pending) return
+    wait(true)
+    setConnected('')
+    setResult({ text: '正在等待已配对插件响应…' })
+    try {
+      const { version, patrol } = await detect()
+      const comparison = compareVersion(version, '已连接插件')
+      if (comparison.state !== 'error') setConnected(version)
+      setResult({
+        ...comparison,
+        text: comparison.text + (patrol ? ' 已允许读取巡检历史。' : ' 请在插件中勾选「允许读取巡检历史」。'),
+      })
+    } catch (error) {
+      setResult({
+        state: 'error',
+        text: error instanceof Error ? error.message : '未连接插件，请核对自动连接开关。',
+      })
+    } finally {
+      wait(false)
+    }
+  }
   const check = () => {
     sequence.current++
     setResult(compareVersion(version.trim().replace(/^v/i, ''), '手动输入'))
@@ -101,7 +125,17 @@ export function PluginTools() {
         <h3>
           <Puzzle size={17} />
           {pluginName}
-          <small>随附版本 v{pluginVersion}</small>
+          <small>
+            {!detect
+              ? '随附版本 v' + pluginVersion
+              : pending
+                ? '正在检测…'
+                : connected
+                  ? '已连接 v' + connected
+                  : result.state === 'error'
+                    ? '未能确认版本'
+                    : '尚未检测'}
+          </small>
         </h3>
         <button
           type="button"
@@ -117,7 +151,7 @@ export function PluginTools() {
           }}
         >
           <Download size={16} />
-          下载配套插件
+          下载配套插件{detect ? ' v' + pluginVersion : ''}
         </button>
       </div>
       {downloadError && (
@@ -125,52 +159,75 @@ export function PluginTools() {
           无法发起下载，请检查浏览器的本地下载权限。
         </p>
       )}
-      <p>请选择插件目录中的 manifest.json，或输入版本号。仅在本页比较，不上传、不保存。</p>
-      <div className="cfg-tools">
-        <input
-          type="file"
-          ref={picker}
-          hidden
-          accept=".json,application/json"
-          aria-label="本地插件清单"
-          title="选择配套插件的 manifest.json，读取名称和版本"
-          onChange={(e) => {
-            const file = e.currentTarget.files?.[0]
-            e.currentTarget.value = ''
-            if (file) void inspect(file)
-          }}
-        />
-        <button
-          type="button"
-          className="btn"
-          title="选择插件清单，自动核对名称和版本号"
-          onClick={() => picker.current?.click()}
-        >
-          <FileJson size={15} />
-          选择 manifest.json
-        </button>
-        <span>或</span>
-        <input
-          type="text"
-          autoComplete="off"
-          spellCheck={false}
-          aria-label="本地插件版本"
-          title="填写配套插件页面显示的版本号，回车检查"
-          placeholder={'本地版本，如 ' + pluginVersion}
-          value={version}
-          onChange={(e) => {
-            sequence.current++
-            setVersion(e.target.value)
-            setResult({ text: '未检查' })
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.nativeEvent.isComposing) check()
-          }}
-        />
-        <button className="btn" type="button" title="将手动输入的版本号与随附版本逐段比较" onClick={check}>
-          检查版本
-        </button>
-      </div>
+      {detect ? (
+        <>
+          <p>检测已配对且开启自动连接的插件，只核对版本和巡检开关。无需读取影刀业务数据。</p>
+          <button
+            type="button"
+            className="btn"
+            title="向配套插件发送本机签名验证，约需 10 秒"
+            disabled={pending}
+            onClick={probe}
+          >
+            <Puzzle size={15} />
+            {pending ? '检测中…' : '检测已连接插件'}
+          </button>
+        </>
+      ) : (
+        <>
+          <p>请选择插件目录中的 manifest.json，或输入版本号。仅在本页比较，不上传、不保存。</p>
+          <div className="cfg-tools">
+            <input
+              type="file"
+              ref={picker}
+              hidden
+              accept=".json,application/json"
+              aria-label="本地插件清单"
+              title="选择配套插件的 manifest.json，读取名称和版本"
+              onChange={(e) => {
+                const file = e.currentTarget.files?.[0]
+                e.currentTarget.value = ''
+                if (file) void inspect(file)
+              }}
+            />
+            <button
+              type="button"
+              className="btn"
+              title="选择插件清单，自动核对名称和版本号"
+              onClick={() => picker.current?.click()}
+            >
+              <FileJson size={15} />
+              选择 manifest.json
+            </button>
+            <span>或</span>
+            <input
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              aria-label="本地插件版本"
+              title="填写配套插件页面显示的版本号，回车检查"
+              placeholder={'本地版本，如 ' + pluginVersion}
+              value={version}
+              onChange={(e) => {
+                sequence.current++
+                setVersion(e.target.value)
+                setResult({ text: '未检查' })
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) check()
+              }}
+            />
+            <button
+              className="btn"
+              type="button"
+              title="将手动输入的版本号与随附版本逐段比较"
+              onClick={check}
+            >
+              检查版本
+            </button>
+          </div>
+        </>
+      )}
       <p role="status" className="cfg-plugin-result" data-state={result.state}>
         {result.text}
       </p>

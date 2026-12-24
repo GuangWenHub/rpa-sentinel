@@ -4,13 +4,19 @@ from hashlib import sha256
 import json
 import sqlite3
 from time import time
+from threading import RLock
+import zlib
 
-from .config import DATA_DIR, env
+from . import storage
+from .config import AUTOMATION_DIR, DATA_DIR, env
 from .storage import read_json, write_json
 
+SALVAGE = "plan_timeout_salvage.json"
 REVIEW = "plan_timeout_review.json"
 PROMPT = "plan_timeout_prompt.json"
 DATABASE = "plan_timeout_history.sqlite3"
+_REVISIONS = "plan_timeout_revisions.sqlite3"
+_review_lock = RLock()
 
 
 def scope():
@@ -18,17 +24,58 @@ def scope():
     return sha256((base + "\n" + env("YINGDAO_ACCESS_KEY_ID")).encode()).hexdigest()
 
 
+def _fixture(plans):
+    # A test must patch storage.DATA_DIR before using synthetic plan identifiers.
+    return bool(storage.DATA_DIR.resolve() == (AUTOMATION_DIR / "data").resolve()
+                and ("test-plan" in plans or set(plans) == {"disabled"}))
+
+
 def read_review():
     value = read_json(REVIEW, {}, initialize=False)
     if isinstance(value, dict) and value.get("version") == 1 and value.get("scope") == scope():
         plans = value.get("plans")
-        if isinstance(plans, dict):
+        if isinstance(plans, dict) and not _fixture(plans):
             return plans
     return {}
 
 
+def _preserve_previous(path):
+    """Save the previous valid draft before replacing it. On failure, leave it untouched."""
+    if not path.is_file():
+        return
+    raw = path.read_bytes()
+    previous = json.loads(raw.decode("utf-8-sig"))
+    if not isinstance(previous, dict) or not isinstance(previous.get("plans"), dict):
+        raise ValueError("原计划草稿无法解析，请先检查文件。")
+    if _fixture(previous["plans"]) or not previous["plans"]:
+        return
+    if previous.get("version") != 1 or not isinstance(previous.get("scope"), str):
+        raise ValueError("计划草稿版本无法识别，已停止覆盖。")
+    tenant = previous["scope"]
+    stamp = path.stat().st_mtime_ns
+    with closing(sqlite3.connect(path.parent / _REVISIONS)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS revisions (scope TEXT,stamp INTEGER,digest TEXT,body BLOB,"
+                   " PRIMARY KEY(scope,digest))")
+        db.execute("INSERT OR REPLACE INTO revisions VALUES(?,?,?,?)",
+                   (tenant, stamp, sha256(raw).hexdigest(), zlib.compress(raw, 1)))
+        # Retain 3 recent saves plus the last observed version for each of 7 days.
+        db.execute("""DELETE FROM revisions WHERE scope=? AND stamp NOT IN (
+            SELECT stamp FROM revisions WHERE scope=? ORDER BY stamp DESC LIMIT 3
+        ) AND stamp NOT IN (
+            SELECT MAX(stamp) FROM revisions WHERE scope=? GROUP BY stamp/86400000000000
+            ORDER BY MAX(stamp) DESC LIMIT 7
+        )""", (tenant, tenant, tenant))
+
+
 def save_review(plans):
-    write_json(REVIEW, {"version": 1, "scope": scope(), "plans": plans}, initialize=False)
+    if _fixture(plans):
+        raise ValueError("禁止向正式草稿保存测试计划。")
+    with _review_lock:
+        try:
+            _preserve_previous(storage.DATA_DIR / REVIEW)
+        except sqlite3.Error as exc:
+            raise OSError("无法备份原计划草稿，未覆盖原文件") from exc
+        write_json(REVIEW, {"version": 1, "scope": scope(), "plans": plans}, initialize=False)
 
 
 def custom_prompt():

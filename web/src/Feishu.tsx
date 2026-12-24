@@ -22,6 +22,7 @@ export type FeishuModel = {
     calendar: string
     error: string
   }
+  cached?: boolean
   pending: boolean
   check: (month: string) => void
   connected: boolean
@@ -32,12 +33,12 @@ const validMonth = (month?: string) => !!month && /^20\d{2}-(0[1-9]|1[0-2])$/.te
 const fileHelp =
   '当前为离线预览。请通过项目中的「启动新版巡检控制台.vbs」打开，再检测飞书 CLI 版本、本人头像和排班。'
 
-function status({ connected, pending, data }: FeishuModel) {
+function status({ connected, pending, data, cached }: FeishuModel) {
   if (!connected) return '未连接本机服务'
   if (pending) return '检测中'
   if (!data) return '待检测'
   if (data.error) return '检测失败'
-  return '已连接'
+  return cached ? '上次检测' : '已连接'
 }
 
 function Status({ model }: { model: FeishuModel }) {

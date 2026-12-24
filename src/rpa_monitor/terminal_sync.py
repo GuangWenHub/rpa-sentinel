@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from .config import load_settings
 from .execution_history import retain_failure
+from .failure_timeline import preserve
 from .rules import normalize_job, is_loop_task, task_name
 from .storage import anomaly_transaction, operation_lock, read_json, record_diagnostic, write_json
 from .yingdao import YingdaoClient, status_cn, without_image_links
@@ -42,11 +43,15 @@ def _version(job):
     return tuple(job.get(key) for key in (*CURRENT_FIELDS, "currentStateEvidence"))
 
 
-def merge_current(original, detail, checked_at):
+def _source(client):
+    return "console/history" if getattr(client, "source", None) == "plugin" else "job/query"
+
+
+def merge_current(original, detail, checked_at, *, source="job/query"):
     """Details often omit schedule identity. Never substitute a rerun date/name."""
     evidence = retain_failure(original, detail)
     if evidence and not original.get("firstFailure") and status_cn(original.get("status")) != "异常":
-        evidence["source"] = "job/query"; evidence["observedAt"] = checked_at
+        evidence["source"] = source; evidence["observedAt"] = checked_at
     result = dict(original)
     result.update({key: value for key, value in detail.items()
                    if key not in IDENTITY and key not in ("firstFailure", "executionTracking", "currentStateEvidence")})
@@ -54,7 +59,7 @@ def merge_current(original, detail, checked_at):
         if not result.get(key) and detail.get(key): result[key] = detail[key]
     if evidence: result["firstFailure"] = evidence
     result["statusCn"] = status_cn(detail["status"])
-    result["currentStateEvidence"] = {"source": "job/query", "checkedAt": checked_at,
+    result["currentStateEvidence"] = {"source": source, "checkedAt": checked_at,
                                       "jobUuid": str(detail["jobUuid"]),
                                       "previousStatus": original.get("status"),
                                       **{key: detail.get(key) for key in CURRENT_FIELDS}}
@@ -63,7 +68,7 @@ def merge_current(original, detail, checked_at):
         "state": "terminal" if result["statusCn"] in ("完成", "异常", "已停止") else "watching",
         "lastCheckedAt": checked_at}
     without_image_links(result)
-    return normalize_job(result)
+    return normalize_job(preserve(original, detail, result))
 
 
 def sync_terminal_states(client=None, *, start=None, end=None, now=None, skip_ids=()):
@@ -90,7 +95,7 @@ def sync_terminal_states(client=None, *, start=None, end=None, now=None, skip_id
                                  is_loop_task(task_name(eligible[uid]), loop_task_names),
                                  str(eligible[uid].get("triggerTime") or ""), uid))
         selected = due[:BATCH_SIZE]
-        result = {"ok": True, "source": "job/query", "start": start, "end": end,
+        result = {"ok": True, "source": _source(client), "start": start, "end": end,
                   "eligible": len(eligible), "due": len(due), "queried": 0, "queryFailed": 0,
                   "updated": 0, "changed": 0, "conflicts": 0, "reused": len(set(eligible) & skipped),
                   "deferred": len(due), "batchLimit": BATCH_SIZE, "updatedAt": now.isoformat()}
@@ -99,13 +104,13 @@ def sync_terminal_states(client=None, *, start=None, end=None, now=None, skip_id
         for uid in selected:
             if time.monotonic() - began >= TIME_BUDGET_SECONDS: break
             result["queried"] += 1
-            check = {**checks.get(uid, {}), "lastAttemptAt": now.isoformat(), "source": "job/query"}
+            check = {**checks.get(uid, {}), "lastAttemptAt": now.isoformat(), "source": _source(client)}
             try:
                 detail = client.query_job(uid)
                 if (not isinstance(detail, dict) or str(detail.get("jobUuid") or "") != uid
                         or status_cn(detail.get("status")) not in ("完成", "异常", "已停止", "运行中", "等待调度", "停止中")):
                     raise ValueError("Unconfirmed execution response")
-                observations[uid] = merge_current(snapshot[uid], detail, now.isoformat())
+                observations[uid] = merge_current(snapshot[uid], detail, now.isoformat(), source=_source(client))
                 check.update({"lastConfirmedAt": now.isoformat(), "consecutiveFailures": 0, "state": "confirmed",
                               "confirmedStatus": detail["status"], "nextCheckAt": (now + timedelta(hours=RECHECK_HOURS)).isoformat()})
             except Exception as error:
@@ -113,6 +118,9 @@ def sync_terminal_states(client=None, *, start=None, end=None, now=None, skip_id
                 check.update({"state": "query_failed", "consecutiveFailures": failures, "errorType": type(error).__name__,
                               "nextCheckAt": (now + timedelta(minutes=min(1440, 10 * 2 ** min(failures - 1, 8)))).isoformat()})
                 result["queryFailed"] += 1
+            check["source"] = _source(client)
+            if check["source"] != result["source"]:
+                result["source"] = "mixed" if updates else check["source"]
             updates[uid] = check
         if not updates:
             return result
@@ -128,7 +136,7 @@ def sync_terminal_states(client=None, *, start=None, end=None, now=None, skip_id
                     else:
                         # Merge against current identity/flags rather than the old
                         # snapshot; only current execution fields are refreshed.
-                        new = merge_current(job, observations[uid], now.isoformat())
+                        new = merge_current(job, observations[uid], now.isoformat(), source=updates[uid]["source"])
                         result["updated"] += 1
                         result["changed"] += status_cn(job.get("status")) != status_cn(new.get("status"))
                         job = new

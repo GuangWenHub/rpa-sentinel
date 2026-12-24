@@ -6,6 +6,7 @@ import {
   Bot,
   Cable,
   CalendarDays,
+  Database,
   Check,
   ChevronRight,
   ListChecks,
@@ -14,6 +15,9 @@ import {
 } from 'lucide-react'
 import Feishu, { FeishuQuick, type FeishuModel } from './Feishu'
 import { PluginTools, Switch, Keywords, Names } from './SettingsControls'
+import { pluginVersion } from './plugin'
+import { LocalCache } from './LocalCache'
+import { peek, remember } from './viewCache'
 import './settings.css'
 import './live-settings.css'
 
@@ -21,9 +25,9 @@ export type ConsoleProps = {
   api: <T>(route: string, body?: Record<string, unknown>) => Promise<T>
   notify: (s: string) => void
   refresh: () => void
-  openDesktop: (key: 'settings' | 'stats' | 'plans') => void
 }
 type Options = {
+  yingdao_connection: 'plugin' | 'key' | 'fallback'
   web_start_page: string
   start_time: string
   end_time: string
@@ -68,8 +72,13 @@ const pages = [
   '计划超时建议',
   '巡检设置',
 ]
-const tabs = ['巡检计划', '循环任务', 'AI 分析', '重试保护', '影刀连接', '飞书连接']
-const icons = [AlarmClock, ListChecks, Bot, ShieldCheck, Cable, CalendarDays]
+const modes: [Options['yingdao_connection'], string, string][] = [
+  ['plugin', '插件实时连接', '通过配套浏览器插件获取控制台记录'],
+  ['key', '仅使用影刀 API Key', '使用影刀公有云 OpenAPI'],
+  ['fallback', '插件优先，API Key 备用', '插件断开时用 Key 继续基础巡检'],
+]
+const tabs = ['巡检计划', '循环任务', 'AI 分析', '重试保护', '影刀连接', '飞书连接', '本地缓存']
+const icons = [AlarmClock, ListChecks, Bot, ShieldCheck, Cable, CalendarDays, Database]
 const guards = [
   ['block_if_same_task_running', '同名任务正在运行', '避免多个执行同时处理同一业务。'],
   ['block_if_evidence_insufficient', '证据不足时拦截', '模型不能确认时，交由人工判断。'],
@@ -115,14 +124,15 @@ export function LiveSettings({
   api,
   notify,
   refresh,
-  openDesktop,
   feishu,
   section,
 }: ConsoleProps & { feishu?: FeishuModel; section?: string }) {
-  const [snapshot, setSnapshot] = useState<Snapshot>()
-  const [draft, edit] = useState<Options>()
+  const [snapshot, setSnapshot] = useState<Snapshot | undefined>(
+    () => peek<Snapshot>('settings', {}) ?? undefined,
+  )
+  const [draft, edit] = useState<Options | undefined>(() => snapshot?.values)
   const [tab, go] = useState(() => Math.max(0, tabs.indexOf(section || '')))
-  const [busy, wait] = useState(false)
+  const [busy, wait] = useState(true)
   const [error, warn] = useState('')
   const [tested, test] = useState(false)
   const [dirtyKey, markKey] = useState(false)
@@ -140,6 +150,7 @@ export function LiveSettings({
     api<Snapshot>('settings')
       .then((v) => {
         if (current) {
+          remember('settings', {}, v)
           setSnapshot(v)
           edit(v.values)
           markKey(false)
@@ -211,6 +222,27 @@ export function LiveSettings({
     markKey(false)
     test(false)
   }
+  async function initialize() {
+    if (
+      busy ||
+      dirty ||
+      !window.confirm(
+        '使用已保存的本地 Codex 配置和脱敏样例初始化分析会话？成功后替换本机 .env 中的分析会话 ID。',
+      )
+    )
+      return
+    wait(true)
+    warn('')
+    try {
+      const result = await api<{ message: string }>('init-ai', { confirmed: true })
+      notify(result.message)
+      bump((n) => n + 1)
+    } catch (error) {
+      warn(message(error))
+    } finally {
+      wait(false)
+    }
+  }
   async function submit(action: 'save' | 'test' | 'shadow') {
     if (busy || !snapshot) return
     wait(true)
@@ -230,6 +262,7 @@ export function LiveSettings({
           ? { shadow: { id: shadowId.current?.value || '', secret: shadowSecret.current?.value || '' } }
           : { values: v, key: apiMode ? key.current?.value || '' : '' }
       const next = await api<Snapshot>('save-settings', { revision: snapshot.revision, ...payload })
+      remember('settings', {}, next)
       setSnapshot(next)
       edit(next.values)
       resetKey()
@@ -517,13 +550,14 @@ export function LiveSettings({
                   ))}
                 </datalist>
                 <div className="cfg-row">
-                  <p>模型候选来自本机 Codex 缓存。需要初始化分析会话时，可在原生工具中完成。</p>
+                  <p>模型候选来自本机 Codex 缓存。请先保存配置，再初始化会话。</p>
                   <button
                     className="btn"
-                    title="打开原生巡检设置，不会自动初始化模型"
-                    onClick={() => openDesktop('settings')}
+                    title="确认后使用已保存的本地模型初始化会话"
+                    disabled={dirty}
+                    onClick={initialize}
                   >
-                    打开会话设置
+                    初始化分析会话
                   </button>
                 </div>
               </>
@@ -570,7 +604,43 @@ export function LiveSettings({
           )}
           {tab === 4 && (
             <>
-              <p>巡检和机器人名单使用影刀公有云 OpenAPI。读取控制台计划和核对外部重试还需配套插件授权。</p>
+              <div className="cfg-sources" role="radiogroup" aria-label="影刀连接方式">
+                {modes.map(([value, label, hint]) => (
+                  <label
+                    key={value}
+                    title={hint}
+                    className={v.yingdao_connection === value ? 'cfg-active' : ''}
+                  >
+                    <input
+                      type="radio"
+                      title={hint}
+                      name="connection"
+                      value={value}
+                      checked={v.yingdao_connection === value}
+                      onChange={() => change({ yingdao_connection: value })}
+                      aria-label={label}
+                    />
+                    <b>{label}</b>
+                    <small>{hint}</small>
+                  </label>
+                ))}
+              </div>
+              {v.yingdao_connection === 'key' ? (
+                <p className="cfg-warn">仅使用影刀 API Key 时，计划超时建议和跨执行 ID 核对不可用。</p>
+              ) : (
+                <div className="cfg-strip">
+                  <p>
+                    请安装 {pluginVersion} 或更新版，在配套插件中开启自动连接，并勾选「允许读取巡检历史」。插件读取执行信息及简短摘要，不传递截图链接。计划写入与跨执行
+                    ID 核对需手动授权。
+                  </p>
+                  <p>
+                    {v.yingdao_connection === 'plugin'
+                      ? '仅使用插件时无法补取异常截图，插件断开将暂停本轮巡检。'
+                      : '缺图时用备用 Key 核对同一次失败并下载原图。插件断开时可继续基础巡检，计划超时建议需等插件恢复。'}
+                  </p>
+                </div>
+              )}
+              <p>机器人列表、停止、重试和再次执行另需影刀 API Key。备用 API 与浏览器请使用同一企业。</p>
               <div className="cfg-test">
                 <h3>公有云凭据 · {snapshot.shadowReady ? '已配置' : '待配置'}</h3>
                 <p>已有值不会显示。更新时同时替换本机 .env 中的 ID 和 Secret，保留其他变量。</p>
@@ -616,7 +686,9 @@ export function LiveSettings({
                   </button>
                 </div>
               </div>
-              <PluginTools />
+              <PluginTools
+                detect={() => api<{ version: string; patrol: boolean }>('plugin-version').finally(refresh)}
+              />
             </>
           )}
           {tab === 5 &&
@@ -625,6 +697,7 @@ export function LiveSettings({
             ) : (
               <p className="cfg-warn">连接本机服务后可检测飞书 CLI 并查看排班。</p>
             ))}
+          {tab === 6 && <LocalCache />}
         </fieldset>
       </div>
     </div>

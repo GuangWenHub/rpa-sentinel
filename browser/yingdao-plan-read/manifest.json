@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "哨兵计划查看",
-  "description": "管理影刀自动只读连接与登录恢复，支持哨兵计划和历史核对。",
-  "version": "1.5.0",
+  "description": "管理影刀自动只读连接与登录恢复，支持哨兵计划、历史核对及独立授权的巡检。",
+  "version": "1.6.1",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw2PJrnZLuYj1BTkfpEdKB19pg3lt0M4goaRzR1XjdivgDX+Afoj2fmB2IdMoXBf0aKw1D2aNoJTMIajkaWSUSfmGuMxK23wVCZ3Dz7RRCXQIC/WNm4d1ssI/pODdw34ppd1sFUcaf70IATVJVM/P3Dah1qk/cJVR3mTo5LMqSJ65KYeYcRGdUI2XJ4afJQJx8k0HMEE4158UofGCs9WdAQGFGQqtmM0XPk6cAjh46dIW7n6MWprKrvJVTQ4aw6NB8QqzNB0XSCEqRtKcGyQ+PU8/2Y/rL/EzDBzbph5XLOxA2r+5eIwrvY4zg10M3k4RNnpcpCV3LLa9YCTR60kumwIDAQAB",
   "permissions": ["activeTab", "scripting", "storage", "alarms"],
   "host_permissions": ["http://127.0.0.1/*", "https://console.yingdao.com/*"],

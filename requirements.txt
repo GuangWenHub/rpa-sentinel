@@ -1,1 +1,2 @@
-PySide6>=6.8,<7
+# Python 3.13 on Windows. The local service and Win32 tray use only the standard library.
+# Web build dependencies are pinned separately in web/package-lock.json.

@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, RefreshCw, Search, SlidersHorizontal, Trash2, X } from 'lucide-react'
 import type { ConsoleProps } from './LiveSettings'
+import { peek, remember, pref, savePref, usePreference } from './viewCache'
+import { postLocal } from './localClient'
+import { clearViews, type CachePreview } from './LocalCache'
 import './stats.css'
 import './live-settings.css'
 
@@ -23,6 +26,7 @@ type Rules = {
   stopped_as_failure: boolean
 }
 type Report = {
+  detailId?: string
   revision: string
   rules: Rules
   start: string
@@ -42,7 +46,20 @@ type Report = {
   coverageEnd: string
 }
 type Interval = { start: string; end: string }
-type Cache = { count: number; version: string }
+type StatsQuery = Interval & { mode: number; selected: string[] }
+type Sample = {
+  id: string
+  name: string
+  time: number
+  robot: string
+  state: string
+  final: string
+  duration: number | null
+  outcome: string
+  historicalFailure: number
+  recovered: number
+}
+type Locate = { locate: (id: string) => void }
 const iso = (date: Date) => date.toISOString().slice(0, 10)
 const shift = (day: string, n: number) => iso(new Date(Date.parse(day) + n * 86400000))
 const monday = (s: string) => shift(s, -((new Date(s).getUTCDay() + 6) % 7))
@@ -83,7 +100,7 @@ function Tabs({ items, value, set }: { items: string[]; value: number; set: (n: 
 }
 
 function Trend({ report, open }: { report: Report; open: (title: string, item: Counts) => void }) {
-  const [unit, set] = useState(0)
+  const [unit, set] = usePreference('statsUnit', 0)
   const series = report.trends[(['day', 'week', 'month'] as const)[unit]]
   const rates = series.flatMap((r) => (r.successRate === null ? [] : [r.successRate]))
   const min = Math.max(0, Math.min(90, Math.floor(Math.min(...rates) / 10) * 10 - 10))
@@ -222,8 +239,119 @@ function Daily({ report, open }: { report: Report; open: (label: string, item: C
   )
 }
 
-function Charts({ report }: { report: Report }) {
-  const [sort, order] = useState(0)
+function DetailRows({ label, row, report, locate }: { label: string; row: Counts; report: Report } & Locate) {
+  const [offset, turn] = useState(0)
+  const [match, select] = useState(
+    label.startsWith('区间失败 · ') ? 'failure' : label.startsWith('重试已恢复 · ') ? 'recovered' : '',
+  )
+  const [snapshot, show] = useState<{ rows: Sample[]; total: number }>()
+  const [error, warn] = useState('')
+  const today = row === report.today
+  const start = today ? report.today.date : 'start' in row ? row.start : report.start
+  const end = today ? report.today.date : 'end' in row ? row.end : report.end
+  const name = 'name' in row ? row.name : ''
+  const id = report.detailId
+  useEffect(() => {
+    if (!id) return
+    let active = true
+    warn('')
+    show(undefined)
+    postLocal<{ rows: Sample[]; total: number }>('stats-detail', {
+      detailId: id,
+      offset,
+      start,
+      end,
+      name,
+      outcome: match,
+    })
+      .then((r) => {
+        if (active) show(r)
+      })
+      .catch((e) => {
+        if (active) warn(errorText(e))
+      })
+    return () => {
+      active = false
+    }
+  }, [start, end, name, id, offset, match])
+  return (
+    <>
+      <div className="st-flex ls-paging">
+        <select
+          title="按本次统计结果筛选执行明细"
+          value={match}
+          onChange={(e) => {
+            turn(0)
+            select(e.target.value)
+          }}
+        >
+          <option value="">全部执行</option>
+          <option value="failure">失败</option>
+          <option value="success">成功</option>
+          <option value="recovered">重试已恢复</option>
+          <option value="other">未计入分母</option>
+        </select>
+        <small>{snapshot ? '共 ' + snapshot.total + ' 条 · 每页 50 条' : '执行明细'}</small>
+        <button className="btn" disabled={!offset} onClick={() => turn(offset - 50)}>
+          上一页
+        </button>
+        <button
+          className="btn"
+          disabled={!snapshot || offset + 50 >= snapshot.total}
+          onClick={() => turn(offset + 50)}
+        >
+          下一页
+        </button>
+      </div>
+      <div className="st-body" key={offset + match}>
+        {error ||
+          (!id
+            ? '本机图表快照暂无明细，请刷新统计。'
+            : !snapshot
+              ? '正在读取明细…'
+              : !snapshot.total
+                ? '没有符合条件的执行记录'
+                : '')}
+        {snapshot?.rows.map((r) => (
+          <div key={r.id}>
+            <span>{new Date(r.time + 28800000).toISOString().slice(0, 16).replace('T', ' ')}</span>
+            <button className="st-task" onClick={() => locate(r.id)} title={r.name + ' · 定位本次执行'}>
+              {r.name}
+            </button>
+            <span title={r.robot}>{r.robot || '—'}</span>
+            <span
+              title={
+                '最新状态 ' +
+                r.final +
+                ' · 曾失败 ' +
+                r.historicalFailure +
+                ' 次' +
+                (r.duration != null ? ' · 执行 ' + r.duration + ' 秒' : '')
+              }
+            >
+              {r.recovered ? '已恢复 ×' + r.recovered : r.state}
+            </span>
+            <strong
+              style={{
+                color:
+                  r.outcome === 'failure'
+                    ? 'var(--red)'
+                    : r.outcome === 'success'
+                      ? 'var(--green)'
+                      : 'var(--muted)',
+              }}
+            >
+              {r.outcome === 'failure' ? '失败' : r.outcome === 'success' ? '成功' : '其他'}
+            </strong>
+          </div>
+        ))}
+      </div>
+    </>
+  )
+}
+
+function Charts({ report, locate }: { report: Report } & Locate) {
+  const [sort, order] = usePreference('statsOrder', 0)
   const [detail, setDetail] = useState<{ label: string; row: Counts }>()
   const dialog = useRef<HTMLDialogElement>(null)
   const open = (label: string, row: Counts) => {
@@ -308,7 +436,7 @@ function Charts({ report }: { report: Report }) {
         {report.excludedLoops}、高级任务 {report.excludedAdvanced} · 日期无效 {report.invalidDates} ·
         缺失根执行 {report.incompleteChainRecords}
       </p>
-      <dialog className="st-modal ls-summary" ref={dialog}>
+      <dialog className="st-modal ls-summary" ref={dialog} onClose={() => setDetail(undefined)}>
         <div className="st-flex">
           <h2>{detail?.label}</h2>
           <button className="icon-btn" title="关闭统计明细" onClick={() => dialog.current?.close()}>
@@ -333,7 +461,10 @@ function Charts({ report }: { report: Report }) {
                 </div>
               ))}
             </div>
-            <p>按执行证据计算。人工标为已解决不会改变成功率。</p>
+            <p>
+              按执行证据计算。人工标为已解决不会改变成功率。已恢复按失败执行计数，合并后同一行可含多次恢复。
+            </p>
+            <DetailRows key={detail.label} {...detail} report={report} locate={locate} />
           </>
         )}
       </dialog>
@@ -341,23 +472,31 @@ function Charts({ report }: { report: Report }) {
   )
 }
 
-export function LiveStats({ api, notify }: ConsoleProps) {
+export function LiveStats({ api, notify, locate }: ConsoleProps & Locate) {
   const today = iso(new Date(Date.now() + 28800000))
-  const [mode, setMode] = useState(0)
-  const [month, setMonth] = useState(today.slice(0, 7))
-  const [week, setWeek] = useState(weekCode(today))
-  const [from, setFrom] = useState(today.slice(0, 7) + '-01')
-  const [to, setTo] = useState(today)
-  const [report, store] = useState<Report>()
+  const initial = useRef(
+    pref<StatsQuery>('statsQuery', { mode: 0, ...period(0, today.slice(0, 7), '', '', '')!, selected: [] }),
+  ).current
+  const [mode, setMode] = useState(initial.mode)
+  const [month, setMonth] = useState(initial.start.slice(0, 7))
+  const [week, setWeek] = useState(weekCode(initial.mode === 1 ? initial.start : today))
+  const [from, setFrom] = useState(initial.mode === 2 ? initial.start : today.slice(0, 7) + '-01')
+  const [to, setTo] = useState(initial.mode === 2 ? initial.end : today)
+  const [request, setRequest] = useState(() => ({
+    start: initial.start,
+    end: initial.end,
+    selected: initial.selected,
+  }))
+  const [report, store] = useState(() => peek<Report>('stats', request))
   const [query, search] = useState('')
-  const [selected, pick] = useState<string[]>([])
+  const [selected, pick] = useState<string[]>(initial.selected)
   const [rules, setRules] = useState<Rules>()
   const [popup, show] = useState<'rules' | 'pick' | ''>('')
-  const [cache, setCache] = useState<Cache>()
+  const [cache, setCache] = useState<CachePreview>()
   const [busy, wait] = useState(false)
   const [error, warn] = useState('')
   const interval = period(mode, month, week, from, to)
-  const [request, setRequest] = useState(() => ({ ...interval!, selected: [] as string[] }))
+
   const matches = (report?.availableRpas || []).filter((name) =>
     name.toLowerCase().includes(query.toLowerCase().trim()),
   )
@@ -370,6 +509,7 @@ export function LiveStats({ api, notify }: ConsoleProps) {
     api<Report>('stats', request)
       .then((r) => {
         if (active) {
+          remember('stats', request, r)
           store(r)
           setRules(r.rules)
         }
@@ -387,6 +527,7 @@ export function LiveStats({ api, notify }: ConsoleProps) {
   function apply() {
     if (!interval) return
     show('')
+    savePref('statsQuery', { mode, ...interval, selected })
     setRequest({ ...interval, selected })
   }
   async function saveRules() {
@@ -410,10 +551,11 @@ export function LiveStats({ api, notify }: ConsoleProps) {
     warn('')
     try {
       if (!cache) {
-        setCache(await api<Cache>('clear-stats'))
+        setCache(await api<CachePreview>('cache-preview', { groups: ['statistics'] }))
         return
       }
-      const result = await api<{ cleared: number }>('clear-stats', { confirm: true, version: cache.version })
+      const result = await clearViews(cache)
+      store({ ...report!, detailId: undefined })
       notify('已清理 ' + result.cleared + ' 份统计缓存，保留执行证据。')
       setCache(undefined)
     } catch (e) {
@@ -592,11 +734,16 @@ export function LiveStats({ api, notify }: ConsoleProps) {
                       </button>
                     </div>
                     <div className="ls-cache">
-                      {cache && <p>共 {cache.count} 份统计缓存。清理后保留原始执行、历史证据和巡检进度。</p>}
+                      {cache && (
+                        <p>
+                          共 {cache.groups.statistics.count}{' '}
+                          份统计缓存。清理后保留原始执行、历史证据和巡检进度。
+                        </p>
+                      )}
                       <button
                         className="link"
                         title="仅清理统计快照，先预览再确认"
-                        disabled={busy || cache?.count === 0}
+                        disabled={busy || cache?.groups.statistics.count === 0}
                         onClick={clear}
                       >
                         <Trash2 size={14} />
@@ -627,7 +774,7 @@ export function LiveStats({ api, notify }: ConsoleProps) {
             {report.rules.exclude_advanced ? ' · 剔除高级' : ''}
             {report.rules.stopped_as_failure ? ' · 已停止计失败' : ''}
           </div>
-          <Charts report={report} />
+          <Charts key={report.detailId} report={report} locate={locate} />
         </>
       )}
     </div>

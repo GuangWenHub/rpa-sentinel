@@ -1,14 +1,10 @@
 """Opt-in robot monitoring for the local Windows helper. No polling at import time."""
 from __future__ import annotations
 
-import base64
 import json
-import os
 import re
-import subprocess
 import threading
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 from . import config, storage
 from .yingdao import OpenAPIError, YingdaoClient
@@ -18,42 +14,7 @@ GLOBAL = ("enabled", "windows", "urgent")
 FLAGS = ("watch", "down", "up", "evening")
 BEIJING = timezone(timedelta(hours=8))
 CLIENTS = "/oapi/dispatch/v2/client/list"
-ONLINE = {"idle": True, "offline": False}  # Only values confirmed for this tenant.
-
-# A constant script with no interpolation. Names travel via stdin as UTF-8 data;
-# CreateTextNode avoids interpreting them as commands, XML or toast actions.
-_TOAST = r"""
-$ErrorActionPreference = 'Stop'
-$payload = [System.Convert]::FromBase64String([Console]::In.ReadToEnd())
-$notice = [System.Text.Encoding]::UTF8.GetString($payload) | ConvertFrom-Json
-$manager = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime]
-$template = [Windows.UI.Notifications.ToastTemplateType, Windows.UI.Notifications, ContentType=WindowsRuntime]::ToastText02
-$xml = $manager::GetTemplateContent($template)
-$nodes = $xml.GetElementsByTagName('text')
-[void]$nodes.Item(0).AppendChild($xml.CreateTextNode([string]$notice.title))
-[void]$nodes.Item(1).AppendChild($xml.CreateTextNode([string]$notice.text))
-$toast = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType=WindowsRuntime]::new($xml)
-$app = Get-StartApps | Where-Object { $_.AppID -match '(^Microsoft\.Windows\.PowerShell$|\\WindowsPowerShell\\v1\.0\\powershell\.exe$)' } | Select-Object -First 1 -ExpandProperty AppID
-if (!$app) {throw 'No registered notifier'}
-$notifier = $manager::CreateToastNotifier($app)
-if ([string]$notifier.Setting -ne 'Enabled') {throw 'Windows notifications disabled'}
-$notifier.Show($toast)
-"""
-
-
-def windows_notify(title: str, text: str) -> None:
-    """Submit a toast to Windows. Acceptance does not guarantee user visibility."""
-    executable = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    content = json.dumps({"title": title[:120], "text": text[:1600]}, ensure_ascii=False).encode("utf-8")
-    try:
-        subprocess.run(
-            [str(executable), "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-             "-Command", _TOAST], input=base64.b64encode(content), timeout=12, check=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.SubprocessError):
-        raise RuntimeError("Windows 通知提交失败，请检查通知权限") from None
+ONLINE = {"idle": True, "running": True, "offline": False}  # Only values confirmed for this tenant.
 
 
 def _now():
@@ -115,11 +76,26 @@ def _load():
     if (not isinstance(saved, dict) or not isinstance(saved.get("robots"), list)
             or any(type(saved.get(k)) is not bool for k in GLOBAL)
             or not isinstance(saved.get("seen"), dict) or not isinstance(saved.get("slot"), str)
-            or not isinstance(saved.get("events"), list) or type(saved.get("revision")) is not int):
+            or not isinstance(saved.get("events"), list) or type(saved.get("revision")) is not int
+            or saved["revision"] < 0 or not isinstance(saved.get("error"), str)
+            or not isinstance(saved.get("updatedAt"), str)):
         raise ValueError("机器人监控设置不可用")
-    for r in saved["robots"]:
-        if not isinstance(r, dict) or not r.get("id") or any(type(r.get(k)) is not bool for k in FLAGS):
+    ids = set()
+    for row in saved["robots"]:
+        if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", row["id"]) or row["id"] in ids
+                or not isinstance(row.get("name"), str) or not row["name"].strip()
+                or not isinstance(row.get("status"), str) or "online" not in row
+                or (row["online"] is not None and type(row["online"]) is not bool)
+                or any(type(row.get(k)) is not bool for k in FLAGS)):
             raise ValueError("机器人偏好不可用")
+        ids.add(row["id"])
+    # Never use a damaged transition baseline or deduplication slot to trigger a message.
+    if (any(uid not in ids or type(flag) is not bool for uid, flag in saved["seen"].items())
+            or (saved["slot"] and _slot(datetime.fromisoformat(saved["slot"])) != saved["slot"])
+            or any(not isinstance(event, dict) or not isinstance(event.get("time"), str)
+                   or not isinstance(event.get("message"), str) for event in saved["events"])):
+        raise ValueError("机器人监控历史不可用")
     return saved
 
 
@@ -192,7 +168,8 @@ def _channel_result(result):
 class RobotWatch:
     """One shared instance per local helper. Network and notification I/O run outside file locks."""
 
-    def __init__(self):
+    def __init__(self, notify=None):
+        self._notify = notify
         self._client = None
         self._client_stamp = None
         self._fetch_lock = threading.Lock()
@@ -314,10 +291,15 @@ class RobotWatch:
                     outcomes.append("飞书电话和短信加急失败或结果待核实，未重发")
         if state["windows"]:
             try:
-                windows_notify("RPA 异常哨兵 · 机器人提醒", message)
-                outcomes.append("Windows 通知已提交")
+                if self._notify is None:
+                    outcomes.append("Windows 通知未提交，未连接哨兵托盘")
+                else:
+                    self._notify("RPA 异常哨兵 · 机器人提醒", message)
+                    outcomes.append("Windows 通知已提交")
+            except TimeoutError:
+                outcomes.append("Windows 托盘响应超时，通知结果待核实")
             except Exception:
-                outcomes.append("Windows 通知提交失败，请检查系统通知权限")
+                outcomes.append("Windows 通知提交失败，哨兵托盘不可用或系统未接受请求")
         if outcomes:
             with storage.anomaly_transaction():
                 live = _load()
