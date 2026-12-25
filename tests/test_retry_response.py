@@ -144,6 +144,28 @@ class RetryResponseTests(unittest.TestCase):
                     self.assertIn("40301", str(error.exception))
                 send.assert_called_once()
 
+    def test_token_redirect_and_transport_errors_do_not_echo_the_query_or_issue_a_write(self):
+        client = self.client()
+        client._token, client.key_id, client.key_secret = "", "test-id", "test-secret"
+        blocked = HTTPError("https://example.invalid/?accessKeySecret=test-secret", 302, "test-secret",
+                            {"Location": "https://other.invalid"}, None)
+        for failure in (blocked, URLError("test-secret"), ValueError("unexpected test-secret")):
+            with self.subTest(kind=type(failure).__name__), patch.object(yingdao, "urlopen", side_effect=failure) as send:
+                with self.assertRaises(yingdao.OpenAPIError) as error:
+                    client.retry_job("fixture")
+                self.assertTrue(error.exception.auth)
+                self.assertNotIn("test-secret", str(error.exception))
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0].get_method(), "GET")
+
+    def test_http_auth_rejection_differs_from_business_code_and_discloses_no_input(self):
+        client = self.client()
+        client._token, client.key_id, client.key_secret = "", "test-id", "test-secret"
+        with patch.object(yingdao, "urlopen", return_value=self.response({}, http=400)):
+            with self.assertRaisesRegex(yingdao.OpenAPIError, "HTTP 400") as failure:
+                client.token()
+        self.assertNotIn("test-secret", str(failure.exception))
+
     def test_failure_issuing_token_does_not_refresh_again(self):
         client = self.client()
         client._token, client.key_id, client.key_secret = "", "test-id", "test-secret"

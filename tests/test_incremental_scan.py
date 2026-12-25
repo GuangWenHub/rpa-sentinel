@@ -5,6 +5,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from rpa_monitor import monitor, storage
 from rpa_monitor.yingdao import OpenAPIError, YingdaoClient
@@ -64,7 +65,16 @@ class PaginationTests(unittest.TestCase):
             clock.return_value = 208
             self.assertEqual(client.token(), "second")
             self.assertEqual(send.call_count, 2)
-            self.assertIn(b"test%2Bonly", send.call_args.args[0].data)
+            for attempt in send.call_args_list:
+                request = attempt.args[0]
+                self.assertEqual(request.get_method(), "GET")
+                self.assertIsNone(request.data)
+                url = urlsplit(request.full_url)
+                self.assertEqual((url.scheme, url.netloc, url.path),
+                                 ("https", "example.invalid", "/oapi/token/v2/token/create"))
+                self.assertEqual(parse_qs(url.query), {"accessKeyId": ["test-id"], "accessKeySecret": ["test+only"]})
+                self.assertEqual(request.get_header("Cache-control"), "no-store")
+                self.assertFalse(request.has_header("Authorization"))
 
     def test_more_than_fifty_rows_are_read_and_overlapping_ids_deduplicated(self):
         client = client_with_pages([page([job(i) for i in range(100)], True, "p1"),

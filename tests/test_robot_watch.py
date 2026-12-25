@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from rpa_monitor import robot_watch as rw, storage
+from rpa_monitor import robot_watch as rw, storage, yingdao
 
 
 def client(uid="a", state="idle", name="bot1"):
@@ -92,6 +92,109 @@ class RobotWatchTests(unittest.TestCase):
             env.write_text("fixture only", encoding="utf-8")
             self.watch.snapshot(refresh=True)
             self.assertEqual(self.api.call_count, 2)
+
+    def test_rejected_token_then_get_recovers_without_false_alarm_or_leaking_query(self):
+        self.enable(watch=True, up=True, down=True)
+        self.watch = rw.RobotWatch(self.toast)
+        self.api.side_effect = yingdao.YingdaoClient
+        rw.config.ENV_FILE.write_text("YINGDAO_ACCESS_KEY_ID=test@platform\nYINGDAO_ACCESS_KEY_SECRET=fake+&=only", "utf-8")
+
+        def response(**fields):
+            result = Mock()
+            result.__enter__ = Mock(return_value=result)
+            result.__exit__ = Mock(return_value=False)
+            result.getcode.return_value = 200
+            result.read.return_value = json.dumps(fields).encode()
+            return result
+
+        refused = response(success=False, code=400, msg="private server text")
+        token = response(success=True, code=200, data={"accessToken": "test-only", "expiresIn": 7200})
+        clients = response(success=True, code=200, **page(client(state="offline")))
+        with patch.object(yingdao, "urlopen", side_effect=[refused, token, clients, clients]) as send:
+            self.watch.tick()
+            failed = self.watch.snapshot()
+            self.assertIn("业务码 400", failed["error"])
+            self.assertIsNone(failed["robots"][0]["online"])
+            self.assertEqual(send.call_count, 1)
+            self.now.return_value += timedelta(seconds=30)
+            self.watch.tick()
+            self.assertEqual(send.call_count, 1)
+            recovered = self.watch.snapshot(refresh=True)
+            self.assertEqual(recovered["error"], "")
+            self.assertFalse(recovered["robots"][0]["online"])
+            self.assertTrue(recovered["robots"][0]["watch"])
+            self.watch.tick()
+            self.toast.assert_not_called()
+            self.urgent.assert_not_called()
+            requests = [item.args[0] for item in send.call_args_list]
+            self.assertEqual([req.get_method() for req in requests], ["GET", "GET", "POST", "POST"])
+            self.assertIn("test%40platform", requests[1].selector)
+            self.assertIn("fake%2B%26%3Donly", requests[1].selector)
+            self.assertEqual(requests[2].full_url, yingdao.BASE + rw.CLIENTS)
+            self.assertEqual(requests[2].get_header("Authorization"), "Bearer test-only")
+            for fragment in ("private", "accessKey", "fake", "test-only", "test@"):
+                self.assertNotIn(fragment, self.path.read_text("utf-8"))
+
+    def test_background_auth_cooldown_expires_and_configuration_changes_take_priority(self):
+        self.enable(watch=True)
+        self.request.reset_mock()
+        self.request.side_effect = [rw.OpenAPIError(400, auth=True), rw.OpenAPIError(400, auth=True), page(client())]
+        self.watch.tick()
+        self.now.return_value += timedelta(minutes=4)
+        self.watch.tick()
+        self.assertEqual(self.request.call_count, 1)
+        self.now.return_value += timedelta(minutes=1)
+        self.watch.tick()
+        self.assertEqual(self.request.call_count, 2)
+        rw.config.ENV_FILE.write_text("fixture only", "utf-8")
+        self.watch.tick()
+        self.assertEqual(self.request.call_count, 3)
+        self.assertFalse(self.watch.snapshot()["error"])
+
+    def test_auth_cooldown_does_not_skip_a_new_evening_slot(self):
+        self.enable(watch=True, evening=True)
+        self.request.reset_mock()
+        self.now.return_value = self.now.return_value.replace(minute=59)
+        self.request.side_effect = [rw.OpenAPIError(400, auth=True), page(client(state="offline"))]
+        self.watch.tick()
+        self.now.return_value += timedelta(minutes=1)
+        self.watch.tick()
+        self.assertEqual(self.request.call_count, 2)
+        self.assertEqual(self.toast.call_count, 1)
+        self.urgent.assert_not_called()
+
+    def test_auth_recovers_within_final_minute_and_escalates_once(self):
+        self.enable(evening=True)
+        self.request.reset_mock()
+        self.now.return_value = self.now.return_value.replace(hour=18, minute=0)
+        self.request.side_effect = [rw.OpenAPIError(400, auth=True), page(client(state="offline"))]
+        self.watch.tick()
+        self.urgent.assert_not_called()
+        self.now.return_value += timedelta(seconds=30)
+        self.watch.tick()
+        self.watch.tick()
+        self.assertEqual(self.request.call_count, 2)
+        self.urgent.assert_called_once()
+        self.toast.assert_called_once()
+
+    def test_rotating_keys_during_fetch_discards_stale_success_and_failure(self):
+        self.enable(watch=True, down=True)
+        before = self.watch.snapshot()
+        def rotate(*args):
+            rw.config.ENV_FILE.write_text("fixture", "utf-8")
+            return page(client(state="offline"))
+        def rotate_again(*args):
+            rw.config.ENV_FILE.unlink()
+            raise rw.OpenAPIError(400, auth=True)
+        for operation in (rotate, rotate_again):
+            self.request.side_effect = operation
+            self.watch.tick()
+            self.assertEqual(self.watch.snapshot(), before)
+        self.request.side_effect = None
+        self.request.return_value = page(client(state="running"))
+        self.watch.tick()
+        self.assertEqual(self.watch.snapshot()["robots"][0]["status"], "running")
+        self.toast.assert_not_called()
 
     def test_stale_window_cannot_turn_monitor_back_on(self):
         self.enable(evening=True)

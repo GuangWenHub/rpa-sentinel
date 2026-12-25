@@ -31,6 +31,13 @@ def _slot(at):
     return ""
 
 
+def _credential_stamp():
+    try:
+        return config.ENV_FILE.stat().st_mtime_ns
+    except FileNotFoundError:
+        return 0
+
+
 def _read_clients(client):
     rows = {}
     expected = None
@@ -172,6 +179,7 @@ class RobotWatch:
         self._notify = notify
         self._client = None
         self._client_stamp = None
+        self._auth_rejected_at = None
         self._fetch_lock = threading.Lock()
         self._fault = ""
 
@@ -228,15 +236,19 @@ class RobotWatch:
             if dispatch and not initial["enabled"]:
                 return
             start = _now()
-            if dispatch and not any(row["watch"] for row in initial["robots"]):
-                # A list used only for closing time needs no daytime or overnight queries.
-                if _slot(start) <= initial["slot"] or not any(row["evening"] for row in initial["robots"]):
-                    return
+            evening_due = _slot(start) > initial["slot"] and any(row["evening"] for row in initial["robots"])
+            if dispatch and not evening_due and not any(row["watch"] for row in initial["robots"]):
+                return
+            stamp = None
             try:
-                try:
-                    stamp = config.ENV_FILE.stat().st_mtime_ns
-                except FileNotFoundError:
-                    stamp = 0
+                stamp = _credential_stamp()
+                # A rejected key must not suppress a user refresh, replacement
+                # credentials or another chance in a still-unconfirmed evening slot.
+                rejected = self._auth_rejected_at
+                if (dispatch and not evening_due and rejected and stamp == self._client_stamp
+                        and initial["error"] and timedelta(0) <= start - rejected < timedelta(minutes=5)):
+                    return
+                self._auth_rejected_at = None
                 if self._client is None or self._client_stamp != stamp:
                     self._client = YingdaoClient()
                     self._client_stamp = stamp
@@ -246,8 +258,12 @@ class RobotWatch:
                 error = "机器人列表读取失败或分页不完整，本次不判断上下线"
                 if isinstance(exc, OpenAPIError):
                     error = str(exc)
+                    if exc.auth and exc.code == "400" and not exc.limited:
+                        self._auth_rejected_at = start
                 with storage.anomaly_transaction():
                     state = _load()
+                    if stamp is not None and stamp != _credential_stamp():
+                        return
                     if state["revision"] == initial["revision"]:
                         if state["error"] != error:
                             _event(state, _now(), error)
@@ -259,8 +275,8 @@ class RobotWatch:
 
             with storage.anomaly_transaction():
                 state = _load()
-                if state["revision"] != initial["revision"]:
-                    return  # preferences changed during the request
+                if state["revision"] != initial["revision"] or stamp != _credential_stamp():
+                    return  # preferences or credentials changed during the request
                 at = _now()
                 changes, offline = _merge(state, clients, at, dispatch)
                 slot = _slot(at)
