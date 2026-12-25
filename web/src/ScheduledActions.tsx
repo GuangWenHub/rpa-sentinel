@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { CalendarClock, Clock3, FastForward, Inbox, RotateCcw, Timer, Undo2 } from 'lucide-react'
 import { clock, problems, type Run } from './data'
-import type { ScheduleItem, ScheduleKind, MachineQueue } from './scheduledRules'
+import { isIdleSchedule, type ScheduleItem, type ScheduleKind, type MachineQueue } from './scheduledRules'
 import { TimeFields, scheduleTime, stamp, type ScheduleTime } from './scheduleTime'
 import './scheduled.css'
 
@@ -21,6 +21,11 @@ type Props = {
 }
 
 const choices = {
+  idle_again: {
+    title: '空闲后再次执行',
+    icon: CalendarClock,
+    hint: '原机器人在线、空闲且队列为空时独立启动应用一次，24 小时后失效。',
+  },
   again: {
     title: '定时再次执行',
     icon: CalendarClock,
@@ -70,14 +75,14 @@ function CreateSchedule({
       ? ['stop']
       : row.state === '异常'
         ? retryBlocked
-          ? ['again']
-          : ['retry', 'idle', 'again']
+          ? ['again', 'idle_again']
+          : ['retry', 'idle', 'again', 'idle_again']
         : row.state === '已停止' || row.state === '完成'
-          ? ['again']
+          ? ['again', 'idle_again']
           : []
   const [kind, choose] = useState<ScheduleKind>(allowed.includes('idle') ? 'idle' : (allowed[0] ?? 'again'))
   const [input, setInput] = useState<ScheduleTime>({ delay: '10' })
-  const issue = kind === 'idle' ? '' : scheduleTime(input, now).issue
+  const issue = isIdleSchedule(kind) ? '' : scheduleTime(input, now).issue
   const reason =
     blocked ||
     (!available
@@ -124,7 +129,7 @@ function CreateSchedule({
               })}
             </div>
             <p>{choices[kind].hint}</p>
-            {kind === 'idle' ? (
+            {isIdleSchedule(kind) ? (
               <>
                 <div className="schedule-machine">
                   <b>{row.robot}</b>
@@ -133,8 +138,8 @@ function CreateSchedule({
                 <div className="schedule-target">
                   <Clock3 size={15} />
                   {machine?.online && !queued(machine)
-                    ? '当前已满足空闲条件，添加后可立即重试。'
-                    : '等待空闲时重新核对原异常和队列。'}
+                    ? '当前已满足空闲条件，添加后可立即触发。'
+                    : '等待空闲时重新核对原执行和队列。'}
                 </div>
               </>
             ) : (
@@ -190,7 +195,7 @@ function ScheduleList({ items, now, available, queues, cancel, advance, free, cl
         <p>
           {available
             ? '仅本标签页模拟。快进会同时核对其他到期操作。已触发仅表示已受理，请到执行记录或看板查看结果。'
-            : '连接中断。空闲重试会等待重连，其他操作到点跳过，可撤销待触发操作。'}
+            : '连接中断。空闲操作会等待重连，定时操作到点跳过，可撤销待触发操作。'}
         </p>
         <div className="schedule-days">
           <button
@@ -236,17 +241,19 @@ function ScheduleList({ items, now, available, queues, cancel, advance, free, cl
               </p>
               <div className="schedule-line">
                 <span>
-                  {kind === 'idle'
+                  {isIdleSchedule(kind)
                     ? waiting
                       ? !available
                         ? '等待连接'
                         : queueText(machine)
-                      : '原机器人在线且空闲'
+                      : state === 'done'
+                        ? '原机器人在线且空闲'
+                        : '按原机器人空闲条件触发'
                     : (kind === 'stop' ? '核对 ' : '执行 ') + stamp(due) + ':' + clock(due).slice(-2)}
                 </span>
                 {waiting && (
                   <div className="actions">
-                    {kind === 'idle' ? (
+                    {isIdleSchedule(kind) ? (
                       <button
                         className="link"
                         disabled={!canFree}

@@ -1249,6 +1249,27 @@ print('ok')`
           (await total()) === '10001',
         'scheduled repeat preserves completed source',
       )
+      // Reset the queued repeat. The same source cannot be booked twice while it is pending.
+      verify(await run(finished, '.row-schedule').isDisabled(), 'pending repeat prevents another booking')
+      await click('.demo')
+      await btn('重置演示数据').click()
+      await Promise.all([page.waitForEvent('load'), btn('确认重置').click()])
+      await nav(3)
+      await schedule(failed)
+      await btn('空闲后再次执行').click()
+      verify(!(await countSel('.schedule-fields')), 'idle repeat does not require a date')
+      await add('idle_again')
+      await btn('模拟空闲').click()
+      await row('idle_again', 'done').waitFor()
+      verify(
+        (await row('idle_again', 'done').innerText()).includes('独立执行 DEMO-1'),
+        'idle repeat creates a new execution after the queue drains',
+      )
+      await closePopup()
+      verify(
+        (await total()) === '10001' && (await run(failed, '.badge').innerText()) === '异常',
+        'idle repeat leaves failed original untouched',
+      )
       await click('.demo')
       await btn('重置演示数据').click()
       await Promise.all([page.waitForEvent('load'), btn('确认重置').click()])

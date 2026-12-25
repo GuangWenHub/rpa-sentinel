@@ -610,13 +610,18 @@ try {
     note: '请同步核对结果',
     execution: { status, active, sent: created, start: created + 1000, end: active ? 0 : created + 62000 },
   })
-  scheduleRows = [executionItem('newer', '运行中', true), executionItem('older', '运行失败')]
+  scheduleRows = [
+    executionItem('newer', '运行中', true),
+    { ...executionItem('older', '运行失败'), kind: 'idle_again' },
+  ]
   await btn('定时管理').click()
   const cards = loc('dialog[open] .schedule-item')
   await cards.first().getByText('运行中', { exact: true }).waitFor()
   assert.equal(await cards.getByText('已受理', { exact: true }).count(), 2)
   assert.ok((await cards.last().innerText()).includes('运行失败'))
   assert.ok(!(await cards.last().innerText()).includes('请同步核对结果'))
+  assert.ok((await cards.last().innerText()).includes('空闲后再次执行'))
+  assert.ok(!(await cards.last().innerText()).includes('预约 '))
   for (const width of [1475, 1154, 960, 390]) {
     await page.setViewportSize({ width, height: 724 })
     assert.ok(await cards.first().evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
@@ -631,8 +636,60 @@ try {
   assert.equal(events.filter((e) => ['action', 'schedule'].includes(e.endpoint)).length, scheduleCount)
   await page.keyboard.press('Escape')
   scheduleRows = []
+  const completed = loc('[data-execution=a2]')
+  await completed.getByText('定时', { exact: true }).click()
+  assert.deepEqual(await options.allTextContents(), ['定时再次执行', '空闲后再次执行'])
+  await btn('空闲后再次执行').click()
+  assert.equal(await loc('dialog[open] .schedule-fields').count(), 0)
+  await btn('添加空闲后再次执行').click()
+  await loc('dialog[open]').waitFor({ state: 'hidden' })
+  const idleAgain = scheduleRequests().at(-1).body
+  assert.ok(
+    idleAgain.confirmed && idleAgain.kind === 'idle_again' && !idleAgain.time && idleAgain.id === 'a2',
+  )
+  await completed.getByText('再次执行', { exact: true }).click()
+  assert.deepEqual(await options.allTextContents(), ['立即再次执行', '空闲后再次执行', '定时再次执行'])
+  assert.equal(await options.first().getAttribute('aria-pressed'), 'true')
+  await btn('空闲后再次执行').click()
+  assert.equal(await loc('.schedule-submit').innerText(), '添加空闲后再次执行')
+  await btn('定时再次执行').click()
+  await page.getByLabel('延迟分钟', { exact: true }).fill('15')
+  await btn('添加定时再次执行').click()
+  await loc('dialog[open]').waitFor({ state: 'hidden' })
+  const timedAgain = scheduleRequests().at(-1).body
+  assert.ok(timedAgain.kind === 'again' && timedAgain.time.delay === '15' && timedAgain.id === 'a2')
+  await completed.getByText('再次执行', { exact: true }).click()
+  replies.push('accepted')
+  await btn('确认再次执行').click()
+  await loc('.la-result').waitFor()
+  const directAgain = events.filter((e) => e.endpoint === 'action').at(-1).body
+  assert.ok(
+    directAgain.confirmed && directAgain.kind === 'again' && !directAgain.time && directAgain.id === 'a2',
+  )
+  await page.keyboard.press('Escape')
   await record.getByText('定时', { exact: true }).click()
-  assert.deepEqual(await options.allTextContents(), ['定时重试', '空闲后重试', '定时再次执行'])
+  assert.deepEqual(await options.allTextContents(), [
+    '定时重试',
+    '空闲后重试',
+    '定时再次执行',
+    '空闲后再次执行',
+  ])
+  for (const [width, height] of [
+    [1908, 918],
+    [1154, 724],
+    [390, 724],
+  ]) {
+    await page.setViewportSize({ width, height })
+    assert.ok(
+      await options.evaluateAll((buttons) =>
+        buttons.every(
+          (b) =>
+            b.title && b.getBoundingClientRect().right <= innerWidth && b.scrollWidth <= b.clientWidth + 1,
+        ),
+      ),
+    )
+  }
+  await page.setViewportSize({ width: 1154, height: 724 })
   assert.equal(await options.nth(1).getAttribute('aria-pressed'), 'true')
   await btn('定时重试').click()
   await page.getByLabel('延迟分钟', { exact: true }).fill('20')
@@ -826,7 +883,14 @@ try {
   await selectedAll.check()
   await op('again').click()
   assert.equal(await modal.locator('[data-result=待确认]').count(), 5)
-  await btn('取消').click()
+  const beforeRepeats = history('schedule').length
+  await btn('空闲后再次执行').click()
+  await btn('确认空闲后再次执行 5 条').click()
+  await finish()
+  const repeats = history('schedule').slice(beforeRepeats)
+  assert.equal(new Set(repeats.map((b) => b.ticket)).size, 5)
+  assert.ok(repeats.every((b) => b.kind === 'idle_again' && !b.time && b.confirmed))
+  await selectedAll.check()
   await op('retry').click()
   assert.equal(await modal.locator('[data-result=已跳过]').count(), 4)
   await shot('batch')

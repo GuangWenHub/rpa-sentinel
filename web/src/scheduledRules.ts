@@ -5,7 +5,9 @@ import type { useRobots } from './Robots'
 
 import { scheduleTime, type ScheduleTime } from './scheduleTime'
 
-export type ScheduleKind = 'again' | 'idle' | 'retry' | 'stop'
+export type ScheduleKind = 'again' | 'idle' | 'idle_again' | 'retry' | 'stop'
+export const isIdleSchedule = (kind: ScheduleKind) => kind === 'idle' || kind === 'idle_again'
+const idleLimit = 24 * 60 * 60 * 1000
 export type ScheduleItem = {
   id: string
   source: Run
@@ -100,7 +102,9 @@ export function useScheduled({
     // Wake for the next due item or an open dialog's minute boundary. Queue
     // updates and robot events trigger their own re-check, without polling.
     const first = Math.min(
-      ...waiting.filter((i) => i.kind !== 'idle' && i.due > now).map((i) => i.due),
+      ...waiting
+        .map((i) => (isIdleSchedule(i.kind) ? i.created + idleLimit : i.due))
+        .filter((due) => due > now),
       modal ? now + 60000 - (now % 60000) : Infinity,
     )
     const handle = Number.isFinite(first)
@@ -130,9 +134,9 @@ export function useScheduled({
     if (!row || blockedBy(row)) return
     if ((kind === 'idle' || kind === 'retry') && !retryable(row)) return
     if (kind === 'stop' && row.state !== '运行中') return
-    if (kind === 'again' && !canRepeat(row)) return
+    if ((kind === 'again' || kind === 'idle_again') && !canRepeat(row)) return
     let due = created
-    if (kind !== 'idle') {
+    if (!isIdleSchedule(kind)) {
       const target = scheduleTime(input, created)
       if (target.issue) {
         // The clock may have crossed the chosen minute since the last render.
@@ -172,11 +176,12 @@ export function useScheduled({
       if (mark(r) === '回收站') return skip('已移入回收站')
       const q = queues[r.robot]
       if ((i.kind === 'idle' || i.kind === 'retry') && !retryable(r)) return skip('异常已处理或已恢复')
-      if (i.kind === 'idle') {
+      if ((i.kind === 'again' || i.kind === 'idle_again') && !canRepeat(r)) return skip('执行状态已变化')
+      if (isIdleSchedule(i.kind)) {
+        if (current >= i.created + idleLimit) return skip('24 小时内未确认空闲，已失效')
         if (!available || !q?.online || q.waiting + q.running + q.stopping > 0) continue
       } else {
         if (i.kind === 'stop' && r.state !== '运行中') return skip('原执行已结束或正在停止')
-        if (i.kind === 'again' && !canRepeat(r)) return skip('执行状态已变化')
         if (current < i.due) continue
         if (!available || !q?.online) return skip('到点时连接不可用或机器人离线，未补发')
       }
@@ -186,7 +191,7 @@ export function useScheduled({
         retry(r)
         note = (i.kind === 'idle' ? '队列已空' : '已到指定时间') + '，已模拟受理原异常重试 · ' + r.id
       } else {
-        const result = execution.perform({ row: r, action: i.kind }, true)
+        const result = execution.perform({ row: r, action: i.kind === 'idle_again' ? 'again' : i.kind }, true)
         if (!result) return skip('触发前状态已变更')
         note = i.kind === 'stop' ? '已模拟请求停止原执行' : '已模拟创建独立执行 ' + result
       }

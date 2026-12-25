@@ -382,7 +382,7 @@ function Table({
                 title={
                   scheduled.reserved.has(r.id)
                     ? '查看或撤销未触发的操作'
-                    : '定时重试、空闲后重试、定时再次执行或延时停止'
+                    : '定时或空闲后重试、再次执行，也可延时停止'
                 }
                 onClick={() => scheduled.open(scheduled.reserved.has(r.id) ? undefined : r)}
               >

@@ -18,6 +18,13 @@ const ops = {
     icon: RotateCcw,
     description: '核实原机器人在线、空闲且无排队任务后重试一次。已空闲时可立即触发，24 小时后失效。',
   },
+  idle_again: {
+    title: '空闲后再次执行',
+    immediate: '',
+    icon: CalendarClock,
+    description:
+      '原机器人在线、空闲且队列为空时，用核实过的原输入独立启动该应用一次。已空闲时可立即触发，24 小时后失效。',
+  },
   again: {
     title: '定时再次执行',
     immediate: '再次执行',
@@ -42,6 +49,8 @@ const phases = {
   unknown: '待核实',
 }
 type Kind = keyof typeof ops
+const isIdle = (kind: Kind) => kind === 'idle' || kind === 'idle_again'
+const idleKind = (action: SelectionAction) => (action === 'again' ? 'idle_again' : 'idle')
 export type LiveAction = 'retry' | 'timedRetry' | 'again' | 'stop' | 'schedule' | 'schedules' | 'analyze'
 type Item = {
   ticket: string
@@ -137,23 +146,23 @@ function TriggerMode({
   mode,
   choose,
   verb,
-  retry,
+  idle,
   batch = false,
 }: {
   mode: Mode
   choose: (v: Mode) => void
   verb: string
-  retry: boolean
+  idle?: 'idle' | 'idle_again'
   batch?: boolean
 }) {
   return (
-    <div className="schedule-kinds" role="group" aria-label={batch ? '批量触发条件' : '重试时机'}>
+    <div className="schedule-kinds" role="group" aria-label={batch ? '批量触发条件' : verb + '时机'}>
       <button title={'确认后立即' + verb} aria-pressed={mode === 'now'} onClick={() => choose('now')}>
         立即{verb}
       </button>
-      {retry && (
-        <button title={ops.idle.description} aria-pressed={mode === 'idle'} onClick={() => choose('idle')}>
-          空闲后重试
+      {idle && (
+        <button title={ops[idle].description} aria-pressed={mode === 'idle'} onClick={() => choose('idle')}>
+          {ops[idle].title}
         </button>
       )}
       <button
@@ -198,12 +207,12 @@ export function SelectionDialog({
   const busy = phase === 'busy',
     done = phase === 'done'
   const label = operationLabel(op)
-  const kind = mode === 'idle' ? 'idle' : op
+  const kind = mode === 'idle' ? idleKind(op) : op
   const eligible = rows.filter((r) => !ineligible(r, op, timed))
   const verb = op === 'retry' ? '重试' : op === 'stop' ? '停止' : label
   const title =
     mode === 'idle'
-      ? '空闲后重试'
+      ? ops[idleKind(op)].title
       : timed
         ? '定时' + verb
         : op === '已解决' || op === '无需处理'
@@ -217,7 +226,7 @@ export function SelectionDialog({
         : '只更新本机处理状态，保留原异常与执行记录。'
     : ai
       ? '逐条将异常信息和可用截图交给已配置的模型。仅保存分析，可能消耗模型额度。'
-      : ops[mode === 'idle' ? 'idle' : op].description
+      : ops[mode === 'idle' ? idleKind(op) : op].description
   useEffect(() => {
     halted.current = false
     const dialog = modal.current!
@@ -345,7 +354,13 @@ export function SelectionDialog({
         <div className="scheduled-panel">
           <div className="schedule-content">
             {phase === 'preview' && !local && !ai && (
-              <TriggerMode mode={mode} choose={choose} verb={verb} retry={op === 'retry'} batch />
+              <TriggerMode
+                mode={mode}
+                choose={choose}
+                verb={verb}
+                idle={op === 'retry' || op === 'again' ? idleKind(op) : undefined}
+                batch
+              />
             )}
             {phase === 'preview' && timed && <TimeFields input={input} now={now} update={update} />}
             <p>
@@ -539,7 +554,7 @@ function History({
       </div>
       <section className="schedule-items" aria-label="正式操作记录">
         {items?.map((i) => {
-          const scheduled = i.kind === 'idle' || i.created !== i.due
+          const scheduled = isIdle(i.kind) || i.created !== i.due
           const op = ops[i.kind]
           return (
             <article key={i.ticket} className="schedule-item" data-kind={i.kind} data-state={i.state}>
@@ -575,7 +590,7 @@ function History({
               <div className="schedule-line">
                 <span>
                   添加于 {stamp(i.created)}
-                  {scheduled && i.kind !== 'idle' ? ' · 预约 ' + stamp(i.due) : ''}
+                  {scheduled && !isIdle(i.kind) ? ' · 预约 ' + stamp(i.due) : ''}
                 </span>
                 {i.state === 'waiting' && (
                   <button
@@ -611,7 +626,8 @@ export function LiveActions({ api, action, row, refresh, notify, close }: Props)
   const [input, setInput] = useState<ScheduleTime>({ delay: '10' })
   const retrying = action === 'retry' || action === 'timedRetry'
   const [mode, setMode] = useState<Mode>(action === 'timedRetry' ? 'idle' : 'now')
-  const scheduling = action === 'schedule' || (retrying && mode !== 'now')
+  const selectable = retrying || action === 'again'
+  const scheduling = action === 'schedule' || (selectable && mode !== 'now')
   const analysis = action === 'analyze'
   const history = action === 'schedules'
   const current = row?.currentState || row?.state
@@ -619,24 +635,25 @@ export function LiveActions({ api, action, row, refresh, notify, close }: Props)
     current === '运行中'
       ? ['stop']
       : row && !ineligible(row, 'retry')
-        ? ['retry', 'idle', 'again']
-        : ['again']
+        ? ['retry', 'idle', 'again', 'idle_again']
+        : ['again', 'idle_again']
   const [chosen, choose] = useState<Kind>(kinds.includes('idle') ? 'idle' : kinds[0])
-  const kind: Kind = retrying
+  const direct = action === 'again' ? 'again' : 'retry'
+  const kind: Kind = selectable
     ? mode === 'idle'
-      ? 'idle'
-      : 'retry'
-    : action === 'schedule' || analysis || history
-      ? chosen
-      : action
-  const timed = scheduling && kind !== 'idle'
+      ? idleKind(direct)
+      : direct
+    : action === 'stop'
+      ? 'stop'
+      : chosen
+  const timed = scheduling && !isIdle(kind)
   const issue = timed ? scheduleTime(input, now).issue : ''
   const title = history
     ? '定时管理'
     : analysis
       ? 'AI 分析'
-      : retrying
-        ? '异常重试'
+      : selectable
+        ? ops[direct].immediate
         : scheduling
           ? '定时与条件操作'
           : ops[kind].immediate
@@ -733,15 +750,15 @@ export function LiveActions({ api, action, row, refresh, notify, close }: Props)
                   </p>
                 ) : (
                   <>
-                    {retrying && (
+                    {selectable && (
                       <TriggerMode
                         mode={mode}
                         choose={(value) => {
                           report('')
                           setMode(value)
                         }}
-                        verb="重试"
-                        retry
+                        verb={retrying ? '重试' : '再次执行'}
+                        idle={idleKind(direct)}
                       />
                     )}
                     {action === 'schedule' && (

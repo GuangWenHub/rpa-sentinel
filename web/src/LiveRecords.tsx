@@ -849,7 +849,7 @@ export function RecordList({
               <button disabled={!canRetry} title="重试原异常执行" onClick={() => action('retry', r)}>
                 异常重试
               </button>
-              <button disabled={!canRepeat} title="独立运行原应用一次" onClick={() => action('again', r)}>
+              <button disabled={!canRepeat} title="立即、定时或原机器人空闲后独立运行原应用一次" onClick={() => action('again', r)}>
                 再次执行
               </button>
               <button
