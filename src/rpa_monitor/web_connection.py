@@ -310,6 +310,27 @@ class PatrolClient:
 
         return self._read(by_plugin, by_api)
 
+    def scheduled_instance(self, begin, end, plan, scene, uid):
+        """Read the original task and its application in one opted-in console context."""
+        if self.mode != "plugin":
+            raise ValueError("只读历史核对必须使用已授权的插件")
+
+        deadline = monotonic() + 22
+
+        def read():
+            self._bridge.retry_until = deadline
+            tasks = [t for t in self._session.iter_task_history(begin, end, self._budget, plan_ids=(plan,))
+                     if t["taskUuid"] == scene]
+            if len(tasks) != 1:
+                return None
+            runs = [r for r in self._session.iter_application_history(begin, end, self._budget)
+                    if r["jobUuid"] == uid]
+            if len(runs) != 1 or runs[0].get("sceneInstUuid") != scene:
+                return None
+            return tasks[0], runs[0]
+
+        return self._read(read, None)
+
     def query_job(self, uid):
         def find():
             if uid not in self._index:

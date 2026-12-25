@@ -50,6 +50,7 @@ class Service:
         self.plans = web_plans.WebPlans()
         self.link = ConnectionStatus()
         self.settings.detect_plugin = self.link.detect
+        self.actions.link = self.link
         self.last_source, self.source_at = self.views.last_read()
         self.lock = threading.RLock()
         self.started = time.monotonic()

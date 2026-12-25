@@ -44,6 +44,32 @@ class PatrolConnectionTests(TestCase):
         return {"context": self.context, "code": "200", "success": True,
                 "data": rows, "page": {"total": len(rows)}}
 
+    def test_original_scene_and_job_use_one_scoped_plugin_context(self):
+        link = conn.ConnectionStatus()
+        self.addCleanup(link.shutdown)
+        with conn.patrol_client({"yingdao_connection": "plugin"}, None, link) as reader:
+            task, job = reader.scheduled_instance(START, END, "schedule", "task", "run")
+        self.assertEqual((task["taskUuid"], job["jobUuid"]), ("task", "run"))
+        self.assertEqual(self.bridge.exchange.call_args_list[0].args[1]["scheduleUuidList"], ["schedule"])
+        self.assertEqual(self.bridge.exchange.call_count, 2)
+        self.assertEqual(link.snapshot()["activeSource"], "")
+        self.bridge.close.assert_called_once()
+        self.factory.assert_not_called()
+
+    def test_original_scene_rejects_changed_tab_and_unrelated_job(self):
+        def switched(path, *args):
+            if path == APPLICATION_HISTORY:
+                self.context = "different"
+            return self.exchange(path, *args)
+        self.jobs[0]["sceneInstUuid"] = "later"
+        with conn.patrol_client({"yingdao_connection": "plugin"}, None) as reader:
+            self.assertIsNone(reader.scheduled_instance(START, END, "schedule", "task", "run"))
+        self.bridge.exchange.side_effect = switched
+        with conn.patrol_client({"yingdao_connection": "plugin"}, None) as reader:
+            with self.assertRaises(RuntimeError):
+                reader.scheduled_instance(START, END, "schedule", "task", "run")
+        self.factory.assert_not_called()
+
     def test_plugin_fetches_history_and_reads_a_day_once(self):
         with conn.patrol_client({"yingdao_connection": "plugin"}, self.factory) as client:
             rows = client.list_jobs(START, END)
