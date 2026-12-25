@@ -55,6 +55,9 @@ class LiveActionTests(unittest.TestCase):
         if path.endswith("/client/query"):
             self.assertEqual(body, {"robotClientUuid": "machine"})
             return {"data": self.machine}
+        if path.endswith("/schedule/list"):
+            rows = self.candidates if body["enabled"] else []
+            return {"data": rows, "page": {"total": len(rows)}}
         if path.endswith("/schedule/detail"):
             self.assertEqual(body, {"scheduleUuid": "plan"})
             return {"data": self.plan}
@@ -714,6 +717,63 @@ class LiveActionTests(unittest.TestCase):
         self.web.handle("schedule", self.body("idle_again"))
         self.detail["scheduleUuid"] = "changed"
         self.assertEqual(actions.WebActions().tick()["state"], "skipped")
+        self.assertFalse(self.starts())
+
+    def prepare_older(self):
+        self.prepare_empty()
+        self.client.iter_task_runs.return_value = [dict(self.task, taskUuid="later", sourceType="manual")]
+        self.candidates = [dict(scheduleUuid="plan", scheduleName=self.job["taskName"])]
+        self.plugin = self.enterContext(patch.object(actions.web_connection, "patrol_client"))
+        self.historical = self.plugin.return_value.__enter__.return_value.scheduled_instance
+        original_task = dict(self.task)
+        original_task.pop("sourceUuid")
+        self.historical.return_value = (original_task, dict(self.job))
+
+    def test_original_instance_checked_after_another_manual_run(self):
+        self.prepare_older()
+        self.web.link = Mock()
+        with patch.object(actions, "load_settings", return_value={"yingdao_connection": "fallback"}):
+            self.web.handle("schedule", self.body("idle_again"))
+            self.queue["dataList"] = [{"status": "created"}]
+            self.assertEqual(self.web.tick()["state"], "waiting")
+            self.plugin.assert_not_called()
+            self.queue["dataList"] = []
+            self.clock += 30000
+            self.assertEqual(self.web.tick()["state"], "accepted")
+        self.plugin.assert_called_once_with({"yingdao_connection": "plugin"}, None, self.web.link)
+        self.historical.assert_called_once_with("2025-01-01 07:59:58", "2025-01-01 08:00:00",
+                                                "plan", "scene", "run")
+        self.assertEqual(len(self.starts()), 1)
+        self.client.retry_job.assert_not_called()
+
+    def test_history_does_not_use_another_run_or_bypass_disabled_plugin(self):
+        self.prepare_older()
+        self.assertEqual(self.web.handle("action", self.body("again"))["state"], "skipped")
+        self.plugin.assert_not_called()
+        task, run = self.historical.return_value
+        with patch.object(actions, "load_settings", return_value={"yingdao_connection": "plugin"}):
+            for pair in (None, (dict(task, sourceType="manual"), run), (dict(task, taskUuid="later"), run),
+                         (dict(task, scheduleUuid="other"), run), (task, dict(run, jobUuid="later")),
+                         (task, dict(run, triggerTime="2025-01-01 08:00:00")), (task, dict(run, sourceType="manual")),
+                         (task, dict(run, inputs=["hidden"])), (task, dict(run, scheduleUuid="other")),
+                         (task, dict(run, robotClientUuid="other")), (task, dict(run, sceneInstUuid="later"))):
+                self.historical.return_value = pair
+                self.assertEqual(self.web.handle("action", self.body("again"))["state"], "skipped")
+            self.historical.side_effect = RuntimeError("private")
+            result = self.web.handle("action", self.body("again"))
+            self.assertEqual(result["state"], "skipped")
+            self.assertNotIn("private", str(result))
+            self.historical.reset_mock()
+            self.candidates.append(dict(self.candidates[0], scheduleUuid="duplicate"))
+            self.assertEqual(self.web.handle("action", self.body("again"))["state"], "skipped")
+            self.historical.assert_not_called()
+        self.assertFalse(self.starts())
+
+    def test_connection_change_before_submit_invalidates_plugin_proof(self):
+        self.prepare_older()
+        with patch.object(actions, "load_settings", side_effect=[{"yingdao_connection": "plugin"},
+                                                               {"yingdao_connection": "key"}]):
+            self.assertEqual(self.web.handle("action", self.body("again"))["state"], "skipped")
         self.assertFalse(self.starts())
 
     def test_again_wait_timeout_must_match_original_machine(self):

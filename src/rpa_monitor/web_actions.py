@@ -14,7 +14,7 @@ import sqlite3
 from time import monotonic, time
 from uuid import UUID
 
-from . import action_results, storage
+from . import action_results, storage, web_connection
 from .codex_ai import analyze
 from .config import load_settings
 from .recovery import is_pending
@@ -340,7 +340,69 @@ def _pin_source(job, scene, schedule):
     return dict(job, sceneInstUuid=scene or current_scene, scheduleUuid=schedule or current_schedule)
 
 
-def _verify_no_inputs(client, job, detail):
+def _plan_candidate(client, name):
+    """Only narrow the history filter. A name never establishes membership."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError()
+    candidates = []
+    for enabled in (True, False):
+        seen, total = set(), None
+        for number in range(1, 11):
+            result = client._post("/oapi/dispatch/v2/schedule/list", {
+                "enabled": enabled, "page": number, "size": 100,
+            })
+            expected, rows = result["page"]["total"], result["data"]
+            if (type(expected) is not int or not isinstance(rows, list)
+                    or (total is not None and total != expected)):
+                raise ValueError()
+            total = expected
+            for row in rows:
+                sid = row["scheduleUuid"]
+                if not isinstance(sid, str) or not sid.strip() or sid in seen:
+                    raise ValueError()
+                seen.add(sid)
+                if row["scheduleName"] == name:
+                    candidates.append(sid)
+            if len(seen) == total:
+                break
+            if not rows or len(seen) > total:
+                raise ValueError()
+        else:
+            raise ValueError()
+    if len(candidates) != 1:
+        raise ValueError()
+    return candidates[0]
+
+
+def _historical_task(client, job, scene, schedule, begin, end, link):
+    # task/newest/list omits the previous instance after a later trigger.
+    # Use only the opted-in patrol channel, never the plan editor or another account.
+    if web_connection.connection_mode(load_settings()) == "key":
+        raise Rejected("原任务已不在最新列表，需连接配套插件并允许读取巡检历史以核实空参数。")
+    plan = schedule or _plan_candidate(client, job.get("taskName"))
+    try:
+        with web_connection.patrol_client({"yingdao_connection": "plugin"}, None, link) as reader:
+            pair = reader.scheduled_instance(begin, end, plan, scene, job["jobUuid"])
+    except (OSError, RuntimeError, ValueError):
+        raise Rejected("无法读取原任务历史，请检查插件连接和巡检历史授权。") from None
+    if not pair:
+        raise ValueError()
+    task, run = pair
+    if (task.get("taskUuid") != scene or run.get("jobUuid") != job["jobUuid"]
+            or run.get("sceneInstUuid") != scene or task.get("sourceUuid") not in (None, "", plan)
+            or task.get("scheduleUuid") not in (None, "", plan)
+            or run.get("triggerTime") not in (None, "", job["triggerTime"])
+            or (run.get("robotUuid") and run["robotUuid"] != job["robotUuid"])
+            or run.get("robotClientUuid") != job["robotClientUuid"]
+            or status_cn(run.get("jobStatus") or run.get("status")) != status_cn(job["status"])
+            or any((run.get(k) or "") != (job.get(k) or "") for k in ("startTime", "endTime"))):
+        raise ValueError()
+    # The signed patrol projection omits sourceUuid. Both the plan-filtered
+    # task lookup and the OpenAPI plan-filtered job lookup must match.
+    return dict(task, sourceUuid=plan), run
+
+
+def _verify_no_inputs(client, job, detail, link=None):
     """An empty parameter object alone is never evidence of a parameterless app."""
     unavailable = "原输入为空，无法核实原计划和应用是否无参数，未再次执行。"
     scene, schedule = _source(_pin_source(detail, *_source(job)))
@@ -352,9 +414,12 @@ def _verify_no_inputs(client, job, detail):
             raise ValueError()
         begin, end = [(trigger + timedelta(seconds=n)).strftime("%Y-%m-%d %H:%M:%S") for n in (-1, 1)]
         matches = [t for t in client.iter_task_runs(begin, end, lambda: None) if t["taskUuid"] == scene]
-        if len(matches) != 1:
+        if len(matches) > 1:
             raise ValueError()
-        task = matches[0]
+        if matches:
+            task, history_run = matches[0], None
+        else:
+            task, history_run = _historical_task(client, job, scene, schedule, begin, end, link)
         sid = task["sourceUuid"]
         if (not isinstance(sid, str) or not sid.strip() or len(sid) > 200
                 or task.get("sourceType") not in ("period", "timer")
@@ -370,7 +435,9 @@ def _verify_no_inputs(client, job, detail):
         if page.get("hasData") is not False or len(runs) != 1 or runs[0]["triggerTime"] != job["triggerTime"]:
             raise ValueError()
         _check_detail(job, runs[0])
-        for item in (job, task, detail, runs[0]):
+        for item in (job, task, detail, runs[0], history_run):
+            if item is None:
+                continue
             _pin_source(item, scene, schedule)
             if (item.get("sourceType") not in (None, "", "period", "timer")
                     or item.get("sourceUuid") not in (None, "", schedule)
@@ -385,6 +452,7 @@ def _verify_no_inputs(client, job, detail):
                 or len(apps) != 1 or apps[0].get("supportParam") is not False
                 or any(apps[0].get(k) not in (None, {}, []) for k in ("robotParams", "params", "inputs", "inputParams"))):
             raise ValueError()
+        return history_run is not None
     except Rejected:
         raise
     except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
@@ -465,7 +533,7 @@ def _set(db, ticket, state, note, wake=0):
     return {"state": state, "message": note}
 
 
-def _dispatch(db, item, scheduled, busy=None):
+def _dispatch(db, item, scheduled, busy=None, *, link=None):
     ticket, uid, kind = item["ticket"], item["uid"], item["kind"]
     idle = kind in _IDLE
     now = _now()
@@ -499,8 +567,12 @@ def _dispatch(db, item, scheduled, busy=None):
         detail = _verify(client, job)
         if kind in _REPEATS:
             _pin_source(detail, *_source(job))
+        used_history = False
         if kind in _REPEATS and detail.get("robotParams") == {}:
-            _verify_no_inputs(client, job, detail)
+            # Avoid opening the browser bridge on every poll of a still-busy queue.
+            if idle and not _idle(client, job, device, detail):
+                return _set(db, ticket, "waiting", "等待原机器人队列清空。", _now() + 30000)
+            used_history = _verify_no_inputs(client, job, detail, link)
             detail = dict(detail, robotParams={"inputs": []})
             # Plan verification can take several requests. Refresh the machine before dispatch.
             device = _machine(client, job)
@@ -515,6 +587,8 @@ def _dispatch(db, item, scheduled, busy=None):
         # immediately before durably marking the request as in flight.
         with storage.anomaly_transaction():
             current_target()
+            if used_history and web_connection.connection_mode(load_settings()) == "key":
+                raise Rejected("核对期间已关闭插件连接，未再次执行。")
             checked_at = _now()
             if (checked_at >= item["created"] + _DAY if idle else checked_at > item["due"] + _GRACE):
                 raise Rejected("核对超出触发时间，未补发。")
@@ -551,6 +625,7 @@ class WebActions:
 
     def __init__(self):
         self.results = action_results.Results()
+        self.link = None
 
     def handle(self, route, body):
         if route not in ("schedules", "cancel-schedule", "action", "schedule", "analyze") or not isinstance(body, dict):
@@ -643,7 +718,7 @@ class WebActions:
         if scheduled:
             return {"state": "waiting", "message": "已添加，可在定时管理查看或撤销。"}
         row = db.execute("SELECT * FROM actions WHERE ticket=?", (ticket,)).fetchone()
-        return _dispatch(db, row, False)
+        return _dispatch(db, row, False, link=self.link)
 
     def tick(self):
         """Handle at most five due items and yield between jobs to other work.
@@ -671,5 +746,5 @@ class WebActions:
                     if not row:
                         continue
                     # Both idle modes share a per-round guard keyed by verified machine ID.
-                    result = _dispatch(db, row, True, busy)
+                    result = _dispatch(db, row, True, busy, link=self.link)
         return result
