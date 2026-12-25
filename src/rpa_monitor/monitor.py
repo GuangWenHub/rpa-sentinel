@@ -6,6 +6,7 @@ from pathlib import Path
 from functools import wraps
 from time import monotonic
 
+from .screenshots import analysis_image, screenshot_path, stored_reference
 from .codex_ai import analyze, next_attempt_time
 from .ai_backend import AIUnavailable
 from .config import load_settings
@@ -245,7 +246,7 @@ def _supplement_evidence(client, anomalies, rows, details, *, known=None, manual
                     or any(observed.get(k) and original.get(k) and observed[k] != original[k]
                            for k in ("startTime", "endTime", "robotUuid", "robotClientUuid"))):
                 continue
-        has_image = bool(event.get("image") if retry else original.get("screenshotPath"))
+        has_image = bool(event.get("image") if retry else screenshot_path(original))
         summary = _failure_text(observed) or _failure_text({"remark": event.get("summary"), "jobUuid": uid})
         if not retry:
             summary = summary or _failure_text(original)
@@ -306,7 +307,7 @@ def _supplement_evidence(client, anomalies, rows, details, *, known=None, manual
             original["screenshotError"] = type(exc).__name__
             continue
         if path:
-            original["screenshotPath"] = row["screenshotPath"] = path
+            original["screenshotPath"] = row["screenshotPath"] = stored_reference(path, uid)
             original.pop("screenshotError", None)
             if summary:
                 record.pop("screenshotCheck", None)
@@ -381,7 +382,7 @@ def _analyze_pending(anomalies: list[dict], rows: list[dict], settings: dict) ->
         retry_started = False
         try:
             before_analysis = deepcopy(record)
-            result = analyze(job, str(job.get("screenshotPath", "")))
+            result = analyze(job, analysis_image(job))
             record.update({"aiState": "done", "analysis": result, "nextAiAttempt": ""})
             from .web_actions import reserved_for_manual
             if settings.get("ai_auto_retry", False) and not reserved_for_manual(job) and _still_pending(before_analysis):

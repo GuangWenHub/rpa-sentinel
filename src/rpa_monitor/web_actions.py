@@ -20,7 +20,8 @@ from .config import load_settings
 from .recovery import is_pending
 from .retry import manual_retry, chain_for
 from .rules import is_loop_task, task_name
-from .web_records import find_current, row_revision, _display, _objects, _screen_path
+from .web_records import find_current, row_revision, _display, _objects
+from .screenshots import analysis_image
 from .yingdao import YingdaoClient, status_cn, OpenAPIError
 
 
@@ -507,13 +508,13 @@ def _analyze(uid, version):
     job = _local(uid, version, "analyze")
     if is_loop_task(task_name(job), load_settings().get("loop_task_names", ())):
         raise Rejected("循环任务按设置跳过 AI 分析。")
-    screen = _screen_path(job)
+    screen = analysis_image(job)
     evidence = {key: _display(job.get(key), 1200) for key in (
         "taskName", "robotName", "robotClientName", "remark", "message", "status", "statusCn",
         "triggerTime", "updateTime")}
     evidence["jobUuid"] = uid
     try:
-        result = analyze(evidence, str(screen or ""))
+        result = analyze(evidence, screen)
     except Exception:
         raise Rejected("AI 分析失败，请核对所选模型的连接、额度与权限。未重试任务。") from None
     with storage.anomaly_transaction():

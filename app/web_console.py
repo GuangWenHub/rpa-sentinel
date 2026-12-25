@@ -792,6 +792,11 @@ class WebConsole:
 
 
 def main():
+    # A linked development checkout must not initialize credentials from the
+    # desktop environment or start a second scheduler with empty ledgers.
+    if (ROOT / ".git").is_file():
+        _message("这是独立开发工作树。请从正式安装目录启动巡检，开发验证请使用隔离测试。")
+        return 1
     if len(sys.argv) == 3 and sys.argv[1] == "--restart-after":
         return restart_after_process(int(sys.argv[2]))
     instance = Instance()

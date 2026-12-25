@@ -16,12 +16,28 @@ from app import web_console as host
 
 @unittest.skipUnless(os.name == "nt", "Windows browser launch")
 class LaunchTests(unittest.TestCase):
+    def test_linked_worktree_stops_before_credentials_and_scheduler(self):
+        with TemporaryDirectory() as folder, patch.object(host, "ROOT", Path(folder)), \
+                patch.object(host, "_message") as message, patch.object(host, "Instance") as instance:
+            (Path(folder) / ".git").write_text("gitdir: synthetic", encoding="utf-8")
+            self.assertEqual(host.main(), 1)
+            instance.assert_not_called()
+            message.assert_called_once()
+            self.assertFalse((Path(folder) / ".env").exists())
+            (Path(folder) / ".env").touch()
+            self.assertEqual(host.main(), 1)
+            instance.assert_not_called()
+
     def test_child_breaks_away_and_only_receives_address_on_stdin(self):
         address = "http://127.0.0.1:1234/#sentinel=example"
         with patch.object(host.subprocess, "run", return_value=Mock(returncode=0)) as run:
             self.assertTrue(host._launch_browser(address))
             args, options = run.call_args
-            self.assertNotIn("sentinel", str(args))
+            # The interpreter may itself reside under a folder named rpa-sentinel.
+            self.assertEqual(args[0][0], host.sys.executable)
+            self.assertNotIn("sentinel", str(args[0][1:]))
+            self.assertNotIn(address, str(args))
+            self.assertNotIn("example", str(args[0][1:]))
             self.assertEqual(options["input"], address.encode("ascii"))
             for flag in (subprocess.CREATE_NO_WINDOW, subprocess.CREATE_BREAKAWAY_FROM_JOB):
                 self.assertTrue(options["creationflags"] & flag)

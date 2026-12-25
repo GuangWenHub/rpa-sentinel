@@ -219,6 +219,57 @@ class WebRecordsTests(unittest.TestCase):
         self.assertEqual(self.records()["total"], 1)
         self.assertEqual(self.records("recycle")["total"], 0)
 
+    def test_moved_images_are_local_for_web_and_patrol_without_editing_ledgers(self):
+        from rpa_monitor.screenshots import stored_reference
+        folder = self.root / "screenshots"
+        folder.mkdir()
+        current = folder / "example.png"
+        raw = b"\x89PNG\r\n\x1a\nlocal"
+        current.write_bytes(raw)
+        portable = stored_reference(str(current), "example")
+        self.assertEqual(portable, "data/screenshots/example.png")
+        previous = self.root / "archive" / portable
+        previous.parent.mkdir(parents=True)
+        previous.write_bytes(raw + b"DO NOT READ")
+        for ref in (str(previous), r"D:\old\data\screenshots\example.png", portable):
+            job = self.sample(screenshotPath=ref, remark="timeout")
+            row = {"job": job, "needsAttention": True}
+            self.put([job], [row])
+            source = self.root / "anomalies.ndjson"
+            before = source.read_bytes()
+            self.assertTrue(self.records()["rows"][0]["hasScreenshot"])
+            image = self.api.handle("screenshot", {"id": "example"})["image"]
+            self.assertEqual(base64.b64decode(image.split(",")[1]), raw)
+            with patch.object(monitor, "analyze", return_value={}) as analyze:
+                monitor._analyze_pending([row], [job], {"ai_auto_retry": False})
+                analyze.assert_called_once_with(job, str(current))
+            self.assertEqual(source.read_bytes(), before)
+        current.write_bytes(b"<svg/>")
+        with patch.object(monitor, "analyze", return_value={}) as analyze:
+            monitor._analyze_pending([{"job": job, "needsAttention": True}], [job], {})
+            analyze.assert_called_once_with(job, "")
+        current.unlink()
+        self.assertTrue(previous.is_file())
+        self.assertIsNone(web_records._screen_path(self.sample(screenshotPath=str(previous))))
+
+    def test_old_path_must_belong_to_the_same_job_and_not_be_a_network_reference(self):
+        folder = self.root / "screenshots"
+        folder.mkdir()
+        (folder / "example.png").write_bytes(b"example")
+        for ref in (r"\\host\share\data\screenshots\example.png", "x/data/screenshots/example.png",
+                    "../data/screenshots/example.png", "/old/../data/screenshots/example.png",
+                    "data/screenshots/other.png", "/old/screenshots/example.png", "/x/data/screenshots/example.png:alt",
+                    "file:///data/screenshots/example.png", "https://invalid.example/data/screenshots/example.png"):
+            with self.subTest(ref=ref):
+                self.assertIsNone(web_records._screen_path(self.sample(screenshotPath=ref)))
+        # The isolated suite intentionally disallows creating physical hard links.
+        original = Path.stat
+        def multiple_links(path, *args, **kwargs):
+            info = original(path, *args, **kwargs)
+            return Mock(st_nlink=2) if path == folder / "example.png" else info
+        with patch.object(Path, "stat", multiple_links):
+            self.assertIsNone(web_records._screen_path(self.sample(screenshotPath="data/screenshots/example.png")))
+
     def test_screenshot_validates_owner_type_size_and_membership(self):
         location = self.root / "screenshots"
         location.mkdir()
