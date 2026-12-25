@@ -55,6 +55,12 @@ class LiveActionTests(unittest.TestCase):
         if path.endswith("/client/query"):
             self.assertEqual(body, {"robotClientUuid": "machine"})
             return {"data": self.machine}
+        if path.endswith("/schedule/detail"):
+            self.assertEqual(body, {"scheduleUuid": "plan"})
+            return {"data": self.plan}
+        if path.endswith("/job/list") and "scheduleUuid" in body:
+            self.assertEqual(body["scheduleUuid"], "plan")
+            return {"data": {"dataList": self.scoped_runs, "hasData": False}}
         if path.endswith("/job/list"):
             self.assertEqual(body["robotClientUuid"], "machine")
             self.assertIn("waiting", body["statusList"])
@@ -635,6 +641,157 @@ class LiveActionTests(unittest.TestCase):
         stops = [c for c in self.client._post.call_args_list if c.args[0].endswith("/job/stop")]
         self.assertEqual(len(stops), 1)
         self.assertEqual(stops[0].args[1], {"jobUuid": "run"})
+
+    def prepare_empty(self):
+        self.init("finish")
+        self.job.update(sceneInstUuid="scene", triggerTime="2025-01-01 07:59:59")
+        self.partial_run("robotUuid")
+        self.detail.pop("sceneInstUuid")
+        self.detail["robotParams"] = {}
+        self.task = dict(taskUuid="scene", createTime=self.job["triggerTime"], sourceType="period", sourceUuid="plan")
+        self.client.iter_task_runs.return_value = [self.task]
+        self.scoped_runs = [dict(self.detail)]
+        self.plan = dict(scheduleUuid="plan", robotList=[{"robotUuid": "app", "supportParam": False}],
+                         robotClientList=[{"uuid": "machine"}], createTime="2024-01-01 00:00:00",
+                         updateTime="2024-06-02 10:00:00")
+
+    def starts(self):
+        return [c.args[1] for c in self.client._post.call_args_list if c.args[0].endswith("/job/start")]
+
+    def test_again_partial_identity_verified_no_inputs_and_new_receipt(self):
+        self.prepare_empty()
+        body = self.body("again")
+        self.assertEqual(self.web.handle("action", body)["state"], "accepted")
+        self.assertEqual(self.starts(), [dict(accountName="unit", robotUuid="app", params=[],
+                                              idempotentUuid=body["ticket"])])
+        self.assertNotIn("robotUuid", json.loads((self.root / "run_records.json").read_text())[0])
+        self.client.query_job.side_effect = lambda uid: dict(self.detail, jobUuid=uid,
+            startTime=self.time_at(1), endTime=self.time_at(2))
+        self.clock += 3000
+        self.assertEqual(self.read_result()["status"], "运行成功")
+        self.client.query_job.assert_called_with("new-job")
+        self.client.retry_job.assert_not_called()
+
+    def test_no_input_evidence_must_be_unambiguous_and_fresh(self):
+        for target, change in (
+            ("task", {"sourceType": "manual"}), ("task", {"taskUuid": "different"}),
+            ("task", {"createTime": "2025-01-01 07:59:58"}), ("task", {"scheduleUuid": "another"}),
+            ("plan", {"robotList": [{"robotUuid": "app", "supportParam": True}]}),
+            ("plan", {"robotList": [{"robotUuid": "app", "supportParam": 0}]}),
+            ("plan", {"robotList": [{"robotUuid": "app", "supportParam": False, "inputs": ["hidden"]}]}),
+            ("plan", {"robotList": [{"robotUuid": "app", "supportParam": False}] * 2}),
+            ("plan", {"robotClientList": [{"uuid": "another"}]}),
+            ("plan", {"scheduleUuid": "other"}), ("plan", {"updateTime": "2025-01-01 08:00:01"}),
+            ("detail", {"scheduleUuid": "another"}), ("detail", {"robotParams": None}),
+            ("detail", {"params": ["***"]}), ("detail", {"inputParams": "unknown"}),
+            ("detail", {"sourceUuid": "another"}), ("detail", {"sourceType": "manual"}),
+        ):
+            with self.subTest(target=target, change=change):
+                self.prepare_empty()
+                getattr(self, target).update(change)
+                self.assertEqual(self.web.handle("action", self.body("again"))["state"], "skipped")
+        self.prepare_empty()
+        self.scoped_runs[0]["robotParams"] = {"inputs": [{"name": "conflict"}]}
+        self.assertEqual(self.web.handle("action", self.body("again"))["state"], "skipped")
+        self.prepare_empty()
+        self.scoped_runs[0]["jobUuid"] = "another"
+        self.assertEqual(self.web.handle("action", self.body("again"))["state"], "skipped")
+        self.assertFalse(self.starts())
+        self.client.retry_job.assert_not_called()
+
+    def test_empty_needs_instance_and_explicit_inputs_cannot_override_identity_conflict(self):
+        self.prepare_empty()
+        self.job.pop("sceneInstUuid")
+        self.job["scheduleUuid"] = "plan"
+        self.save()
+        self.assertEqual(self.web.handle("action", self.body("again"))["state"], "skipped")
+        self.prepare_empty()
+        self.detail.update(robotParams={"inputs": []}, taskUuid="changed")
+        with self.assertRaises(actions.Rejected):
+            self.web.handle("action", self.body("again"))
+        self.prepare_empty()
+        self.detail.update(robotParams={"inputs": []}, scheduleUuid="plan")
+        self.web.handle("schedule", self.body("idle_again"))
+        self.detail["scheduleUuid"] = "changed"
+        self.assertEqual(actions.WebActions().tick()["state"], "skipped")
+        self.assertFalse(self.starts())
+
+    def test_again_wait_timeout_must_match_original_machine(self):
+        self.waiting_timeout()
+        self.record["job"] = dict(self.job, robotClientUuid="other")
+        self.save()
+        with self.assertRaises(actions.Rejected):
+            self.web.handle("schedule", self.body("idle_again"))
+        self.assertFalse(self.starts())
+
+    def test_again_timed_partial_stopped_and_identity_conflict(self):
+        self.init("stopped")
+        self.partial_run("robotUuid", "robotClientUuid")
+        self.web.handle("schedule", self.body("again"))
+        self.assertIsNone(self.web.tick())
+        self.detail["robotUuid"] = "other"
+        self.clock += 600000
+        self.assertEqual(self.web.tick()["state"], "skipped")
+        self.detail["robotUuid"] = "app"
+        self.web.handle("schedule", self.body("again"))
+        self.clock += 600000
+        self.assertEqual(actions.WebActions().tick()["state"], "accepted")
+        self.assertEqual(len(self.starts()), 1)
+        self.client.retry_job.assert_not_called()
+
+    def test_idle_again_waits_through_restart_and_uses_receipt_for_duplicate_guard(self):
+        self.prepare_empty()
+        with self.assertRaises(ValueError):
+            self.web.handle("action", self.body("idle_again"))
+        body = self.body("idle_again")
+        body.pop("time")
+        self.assertEqual(self.web.handle("schedule", body)["state"], "waiting")
+        self.machine["status"] = "running"
+        self.assertEqual(actions.WebActions().tick()["state"], "waiting")
+        self.machine["status"] = "idle"
+        self.queue["dataList"] = [{"status": "waiting"}]
+        self.clock += 120000
+        self.assertEqual(self.web.tick()["state"], "waiting")
+        self.assertFalse(self.starts())
+        self.queue["dataList"] = []
+        self.clock += 30000
+        self.assertEqual(self.web.tick()["state"], "accepted")
+        self.assertEqual(len(self.starts()), 1)
+        self.assertIsNone(actions.WebActions().tick())
+        self.client.retry_job.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.web.handle("action", self.body("again"))
+        self.clock += 90001
+        self.assertEqual(self.web.handle("schedule", self.body("idle_again"))["state"], "waiting")
+
+    def test_idle_again_does_not_submit_cancelled_expired_or_changed_sources(self):
+        self.prepare_empty()
+        body = self.body("idle_again")
+        self.web.handle("schedule", body)
+        self.web.handle("cancel-schedule", body)
+        self.assertIsNone(self.web.tick())
+        self.web.handle("schedule", self.body("idle_again"))
+        self.clock += 86400001
+        self.assertEqual(self.web.tick()["state"], "skipped")
+        self.web.handle("schedule", self.body("idle_again"))
+        self.job["sceneInstUuid"] = "another"
+        self.save()
+        self.assertEqual(self.web.tick()["state"], "skipped")
+        self.assertFalse(self.starts())
+
+    def test_idle_again_same_machine_does_not_double_start_or_resend_unknown(self):
+        self.partial_run("robotUuid")
+        self.create_batch("idle_again", 2)
+        def unknown(path, body, **kwargs):
+            if path.endswith("/job/start"):
+                raise TimeoutError("private")
+            return self.endpoint(path, body, **kwargs)
+        self.client._post.side_effect = unknown
+        self.web.tick()
+        self.assertEqual(sorted(i["state"] for i in self.history()), ["unknown", "waiting"])
+        self.assertIsNone(actions.WebActions().tick())
+        self.assertEqual(len(self.starts()), 1)
+        self.client.retry_job.assert_not_called()
 
     def test_repeat_reuses_confirmed_input_only_without_mutating_anomaly(self):
         body = self.body("again")
