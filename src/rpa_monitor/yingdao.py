@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from http.client import IncompleteRead
+from http.client import HTTPException, IncompleteRead
 import json
 import re
 from time import monotonic
@@ -9,7 +9,7 @@ from tempfile import NamedTemporaryFile
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener
-from .config import SCREENSHOT_DIR, env
+from .config import SCREENSHOT_DIR, read_dotenv
 from .plan_timeout import BASE, NoRedirect
 from .rules import normalize_job
 
@@ -46,7 +46,7 @@ def status_cn(value) -> str:
 class OpenAPIError(RuntimeError):
     """Keep only a numeric code and a safe description of the failure."""
 
-    def __init__(self, code, message="", retry_after=None, *, transient=False, auth=False, timed_out=False):
+    def __init__(self, code, message="", retry_after=None, *, transient=False, auth=False, timed_out=False, business=False):
         code = str(code)
         self.code = code if re.fullmatch(r"-?[0-9]{1,12}", code) else None
         self.expired = not auth and (self.code == "401" or bool(re.search(
@@ -69,7 +69,12 @@ class OpenAPIError(RuntimeError):
             reason = "OpenAPI 鉴权失败"
         else:
             reason = "OpenAPI 请求被拒绝"
-        super().__init__(reason + (f"（错误码 {self.code}）" if self.code else ""))
+        if auth and self.code == "400" and not self.limited:
+            kind = "业务码" if business else "HTTP"
+            reason = f"影刀未签发 OpenAPI 令牌（{kind} 400），请核对哨兵版本和「巡检设置 → 影刀连接」的公有云凭据。"
+        elif self.code:
+            reason += f"（错误码 {self.code}）"
+        super().__init__(reason)
 
 
 def _request_json(req: Request, timeout: int, *, auth=False) -> dict:
@@ -92,17 +97,18 @@ def _request_json(req: Request, timeout: int, *, auth=False) -> dict:
     if not isinstance(result, dict):
         raise RuntimeError("OpenAPI 响应格式异常")
     if result.get("success") is not True or str(result.get("code")) not in ("0", "200"):
-        raise OpenAPIError(result.get("code"), result.get("message") or result.get("msg"), auth=auth)
+        raise OpenAPIError(result.get("code"), result.get("message") or result.get("msg"), auth=auth, business=True)
     return result
 
 
 class YingdaoClient:
     def __init__(self):
-        self.base = env("YINGDAO_API_BASE_URL", BASE).rstrip("/")
+        settings = read_dotenv()
+        self.base = settings.get("YINGDAO_API_BASE_URL", BASE).rstrip("/")
         if self.base != BASE:
             raise RuntimeError("影刀公有云 API 地址配置不正确")
-        self.key_id = env("YINGDAO_ACCESS_KEY_ID")
-        self.key_secret = env("YINGDAO_ACCESS_KEY_SECRET")
+        self.key_id = settings.get("YINGDAO_ACCESS_KEY_ID")
+        self.key_secret = settings.get("YINGDAO_ACCESS_KEY_SECRET")
         if not self.key_id or not self.key_secret: raise RuntimeError(".env 缺少影刀 API 配置")
         self._token = ""
         self._refresh_at = 0.0
@@ -120,9 +126,16 @@ class YingdaoClient:
         if self._token and monotonic() < self._refresh_at:
             return self._token
         started = monotonic()
-        body = urlencode({"accessKeyId": self.key_id, "accessKeySecret": self.key_secret}).encode("utf-8")
-        req = Request(self.base + "/oapi/token/v2/token/create", data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
-        data = _request_json(req, 30, auth=True).get("data")
+        # The documented GET takes both keys in the query. Never log the URL,
+        # follow redirects, or attach these parameters to a business request.
+        try:
+            query = urlencode({"accessKeyId": self.key_id, "accessKeySecret": self.key_secret})
+            req = Request(self.base + "/oapi/token/v2/token/create?" + query, method="GET",
+                          headers={"Cache-Control": "no-store", "Accept": "application/json"})
+            data = _request_json(req, 30, auth=True).get("data")
+        except (HTTPException, OSError, ValueError):
+            # Transport and URL parser exceptions may contain the entire target.
+            raise OpenAPIError(None, auth=True) from None
         if not isinstance(data, dict) or not isinstance(data.get("accessToken"), str) or not data["accessToken"]:
             raise RuntimeError("影刀鉴权失败")
         try:
