@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 
+from .screenshots import screenshot_path, stored_reference
 from .yingdao import status_cn
 
 _SECRET = re.compile(
@@ -200,13 +201,13 @@ def capture_image(client, job, detail, url):
     if not _matches(event, current) or event.get("image"):
         return
     first = len(events) == 1
-    if first and job.get("screenshotPath"):
+    if first and screenshot_path(job):
         return
     key = image_id(uid, event, len(events))
     try:
         path = client.download_screenshot(url, uid if first else f"failure_{key}")
         if path and first:
-            job["screenshotPath"] = path
+            job["screenshotPath"] = stored_reference(path, uid)
         elif path:
             event["image"] = key
     except Exception as exc:

@@ -5,6 +5,7 @@ import json
 import sys
 from datetime import date
 
+from .screenshots import analysis_image
 from .codex_ai import analyze, initialize_analysis_session
 from .ai_backend import AIUnavailable, test_connection
 from .config import load_settings, save_settings
@@ -106,7 +107,7 @@ def _main(argv=None) -> int:
                 rows = filter_anomaly_view(rows, args.view)
             _print(weekly_page(rows, args.recent_days, args.before, args.since) if args.recent_days else rows)
         elif args.command == "analyze":
-            job = _find_job(args.job); result = analyze(job, str(job.get("screenshotPath", "")))
+            job = _find_job(args.job); result = analyze(job, analysis_image(job))
             with anomaly_transaction():
                 rows = read_ndjson("anomalies.ndjson")
                 for row in rows:

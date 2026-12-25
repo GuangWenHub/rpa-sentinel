@@ -263,11 +263,20 @@ $env:PYTHONPATH = (Resolve-Path '.\src').Path
 
 升级或备份前先保存页面编辑，等待正在写入的操作结束，从托盘退出。重启后，使用托盘打开新页面。内存里的控制台授权不会跨进程保留。不要把本机目录作为公开的故障附件。
 
+### 迁移安装目录
+
+1. 保存编辑，等待提交完成，从托盘选「退出程序」。提前检查预约，停机期间不会触发。若已有附加工作树，先记录各自位置和未提交改动，移动主检出后用 Git 的 worktree repair 核对关联。
+2. 完整移动主检出，包括隐藏的 .git、.env、data/ 和浏览器配对公钥。保留原始数据。核对当前目录的 Python 环境，失效时按 README 重建虚拟环境。重建正式 Web 页面，修改快捷方式目标和起始目录。
+3. 仍用原 Windows 用户时保留配对。浏览器加载的未打包扩展可能仍指向原目录。核实来源，必要时从新目录加载 browser/yingdao-plan-read，核实自动连接、历史读取及登录选项。以「检测已连接插件」返回的在线版本为准。新实例需要重新建立临时会话。
+4. 从正式目录启动，检查单实例、设置、历史异常及图片、回收站、计划草稿和预约状态。输入目录变化不应触发重试或重新创建已有预约。核对后台本轮的实际读取来源。
+5. 旧版截图记录可能含绝对路径。哨兵只读取当前 data/screenshots 内与该执行对应的文件。缺图时检查文件是否完整搬迁，避免清空账本。重建页面索引不会改写原始异常。
+
 ## 源码导航
 
 - `app/web_console.py` 负责入口、进程生命周期、单实例托盘和本机服务。`app/web_server.py` 限定同源回环与临时授权。`resources.py` 在调度循环中独立采样，`ResourceHistory.tsx` 展示趋势，`web_views.py` 持久化偏好与页面展示结果，`web_connection.py` 选择巡检读取方式。
 - `web_service.py` 编排巡检与同步。`web_actions.py` 处理立即操作和持久化队列。`web_records.py` 提供本机索引、检索和人工处置。`web_settings.py` 校验配置、连接与统计请求。
 
+- `screenshots.py` 统一核对截图归属、迁移后的本机路径和 AI 附件格式。
 - `config.py` 负责路径、`.env`、GUI 设置和默认值。
 - `yingdao.py` 负责影刀令牌、运行记录、详情、截图及重试接口。
 - `plan_timeout.py`、`timeout_suggestions.py`、`timeout_batch.py`、`timeout_cache.py`、`timeout_replay.py` 的职责和验证方式见[计划超时建议](#计划超时建议)。

@@ -11,12 +11,12 @@ from contextlib import closing
 from datetime import date, datetime, timedelta
 import hashlib
 import json
-from pathlib import Path
 import re
 import sqlite3
 import threading
 
 from . import storage
+from .screenshots import screenshot_path
 from .config import normalize_loop_task_names
 from .execution_history import read_history
 from .failure_timeline import _failure_text, _display, _millis, projection, groups
@@ -123,25 +123,7 @@ def find_current(uid):
 
 
 def _screen_path(job):
-    uid = _uid(job)
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", uid) or not job.get("screenshotPath"):
-        return None
-    # Never resolve a client- or ledger-supplied UNC path. Only inspect the
-    # expected local file after exact matching against the producer's contract.
-    root = storage.DATA_DIR / "screenshots"
-    expected = root / (uid + ".png")
-    if Path(str(job["screenshotPath"])) != expected:
-        return None
-    try:
-        if (root.resolve(strict=True) != storage.DATA_DIR.resolve() / "screenshots"
-                or expected.resolve(strict=True) != root.resolve() / expected.name):
-            return None
-        info = expected.stat()
-        if info.st_nlink == 1 and 0 < info.st_size <= _MAX_IMAGE and expected.is_file():
-            return expected
-    except (OSError, RuntimeError):
-        pass
-    return None
+    return screenshot_path(job, max_bytes=_MAX_IMAGE)
 
 
 def _image(uid, picture=""):
@@ -455,7 +437,7 @@ def _refresh(db):
                     ("runs", names[:2], lambda *args: _run_values(*args, db), 13),
                     ("issues", names[2:4] + ("screenshots",), _issue_values, 17),
                 ):
-                    version = "events-v4:" + rule_version + _stamp(files)
+                    version = "events-v5:" + rule_version + _stamp(files)
                     if cached.get(table) == version:
                         continue
                     db.execute("DELETE FROM " + table)

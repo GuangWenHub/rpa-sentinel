@@ -39,6 +39,13 @@ class ActiveTrackingTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         storage.write_json("monitor_state.json", {"completedThrough": (NOW - timedelta(minutes=10)).isoformat()})
 
+    def store_image(self, url, uid):
+        folder = Path(self.directory.name) / "screenshots"
+        folder.mkdir(exist_ok=True)
+        path = folder / (uid + ".png")
+        path.write_bytes(b"\x89PNG\r\n\x1a\nsynthetic")
+        return str(path)
+
     def scan(self):
         return monitor.run_scan(force=True, analyze_ai=False)
 
@@ -88,14 +95,14 @@ class ActiveTrackingTests(unittest.TestCase):
         record, = storage.read_ndjson("anomalies.ndjson")
         record.update(aiState="done", analysis={"summary": "first decision"})
         storage.write_ndjson("anomalies.ndjson", [record])
-        self.client.download_screenshot.return_value = "local-image"
+        self.client.download_screenshot.side_effect = self.store_image
         with patch.object(monitor, "analyze") as analyze:
             for _ in range(2):
                 self.assertTrue(monitor.sync_pending()["ok"])
             analyze.assert_not_called()
         self.client.download_screenshot.assert_called_once_with("test://late", "old-run")
         updated, = storage.read_ndjson("anomalies.ndjson")
-        self.assertEqual(updated["job"]["screenshotPath"], "local-image")
+        self.assertEqual(updated["job"]["screenshotPath"], "data/screenshots/old-run.png")
         self.assertEqual(updated["analysis"], record["analysis"])
         self.assertEqual(updated["handlingStatus"], "pending")
         self.assertNotIn("test://", str(storage.read_json("run_records.json", [])) + str(updated))
@@ -124,11 +131,11 @@ class ActiveTrackingTests(unittest.TestCase):
             supplement(manual=True)
         api.download_screenshot.assert_not_called()
         api.query_job.return_value = valid
-        api.download_screenshot.return_value = "local-image"
+        api.download_screenshot.side_effect = self.store_image
         supplement(manual=True)
         supplement(manual=True)
         api.download_screenshot.assert_called_once_with("test://image", "old-run")
-        self.assertEqual(record, {"job": dict(first, screenshotPath="local-image", remark="sample issue")})
+        self.assertEqual(record, {"job": dict(first, screenshotPath="data/screenshots/old-run.png", remark="sample issue")})
         client.query_job.assert_not_called()
 
     def test_supplement_ignores_handled_issues_and_limits_extra_requests(self):
@@ -201,7 +208,10 @@ class ActiveTrackingTests(unittest.TestCase):
             row = first.copy()
             record = {"job": first.copy(), "handlingStatus": "pending", "aiState": "done"}
             if image == "present":
-                record["job"]["screenshotPath"] = "old-image"
+                picture = Path(self.directory.name) / "screenshots" / "old-run.png"
+                picture.parent.mkdir()
+                picture.write_bytes(b"\x89PNG\r\n\x1a\noriginal")
+                record["job"]["screenshotPath"] = str(picture)
             client = Mock(source="plugin", mode="fallback")
             api = client.api_factory.return_value
             detail = dict(first, jobRemark="报表加载失败 token=unsafe")
